@@ -124,7 +124,7 @@ Required and optional properties for each source:
 | Birthdays | `Birthday` | Date | Yes | Annual birthday comparison |
 | Birthdays | `Status` | Status or Select | Yes | Includes active employees only |
 
-`BIRTHDAY_NOTION_DATA_SOURCE_ID` can also be left empty to disable birthday checks. The birthday date must include the birth year when the report should display the employee's age.
+Birthday checks are disabled by default. To include employee birthdays in reports, set `BIRTHDAY_NOTION_DATA_SOURCE_ID` to your employee data source ID. The birthday date must include the birth year when the report should display the employee's age.
 
 Health data-source IDs and property names are configured entirely through environment variables. Leave an ID empty to omit that metric. The report adds a `健康` section immediately before `その他` and displays the latest valid measurement per metric. The report date, including `--date`, is the upper bound. Steps display only the date; weight and vitals retain the measurement time. Set `NOTION_WEIGHT_DETAIL_URL`, `NOTION_STEPS_DETAIL_URL`, and `NOTION_VITAL_DETAIL_URL` to the respective database overview URLs to enable detail links. A metric with no usable records or a failed query is omitted; the whole section is omitted when all three metrics are unavailable.
 
@@ -175,9 +175,9 @@ Notion report creation is optional. Set `REPORT_NOTION_ENABLED=true` and `REPORT
 
 子供のお弁当の「お店」が `RAMEN KIMURA` の場合、備考先頭の `合計金額: ...` はSlack・メール・NotionレポートとAI要約への入力に表示しません。数量など後続の備考、他店の表示、元のNotionデータは維持します。
 
-- 議事録は全案件を対象に、当日を含む直近14日間の登録候補を取得し、タイトル内の会議日（YYYY年M月D日、YYYY/M/D、YYYY-M-D）を優先して期間を確認します。会議日がなければ登録日を使います。
-- AIへの入力には議事録の本文・会議日・案件名・チェック状態を含めます。今日以降の具体的な予定を最大5件抽出し、日付・案件名・出典・原文根拠を検証します。無効な項目だけを除外し、有効な項目を残します。
-- ページ内の入れ子・ページ分割に対応しますが、リンク先の別ページ・子ページ・DBは読みません。本文取得は1議事録あたり最大100リクエストで中断し、取得不可と表示します。
+- 議事録は全案件を対象に、当日を含む直近14日間の登録候補を新しい順に最大20件取得し、タイトル内の会議日（YYYY年M月D日、YYYY/M/D、YYYY-M-D）を優先して期間を確認します。会議日がなければ登録日を使います。
+- AIへの入力には議事録の本文・会議日・案件名・チェック状態を含めます。1件16,000バイト、全体100,000バイト・推定32,000トークンを上限とし、今日以降の具体的な予定を最大5件抽出して日付・案件名・出典・原文根拠を検証します。大きすぎる議事録は除外し、入力全体が上限を超えた場合はAIへ送信しません。
+- ページ内の入れ子・ページ分割に対応し、リンク先の別ページ・子ページ・DBは読みません。議事録と関連案件の取得上限は、1実行あたり合計64リクエスト、1,200ブロック、入れ子8階層、30秒です。Notionの応答は1回512 KiB、合計4 MiBまで、保持する議事録データは合計96,000バイトまでです。個別の議事録の応答が大きすぎる場合はその議事録を除き、全体の上限に達した場合は案件動向を取得不可として他の項目を配信します。
 
 追加設定（実値はローカル／本番の環境設定にのみ保存）：
 

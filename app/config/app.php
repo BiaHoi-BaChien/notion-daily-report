@@ -141,10 +141,7 @@ $sources = array_values(array_filter(
     $baseSources,
     static fn (array $source): bool => $source['data_source_id'] !== ''
 ));
-$birthdayDataSourceId = trim((string) $env(
-    'BIRTHDAY_NOTION_DATA_SOURCE_ID',
-    'b050caed-409d-4085-93fa-25d6f0e24728'
-));
+$birthdayDataSourceId = trim((string) $env('BIRTHDAY_NOTION_DATA_SOURCE_ID', ''));
 if ($birthdayDataSourceId !== '') {
     $sources[] = [
         'name' => '誕生日',

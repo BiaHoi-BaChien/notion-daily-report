@@ -10,6 +10,7 @@ interface NotionClientInterface
      * @param array<int, string> $filterPropertyIds
      * @param array<string, mixed> $filter
      * @param array<int, array<string, string>> $sorts
+     * @param MeetingRunBudget|null $budget Shared accounting for every request made by this operation.
      * @return array<int, array<string, mixed>>
      */
     public function queryDataSource(
@@ -17,16 +18,21 @@ interface NotionClientInterface
         array $filterPropertyIds = [],
         array $filter = [],
         array $sorts = [],
-        ?int $maxResults = null
+        ?int $maxResults = null,
+        ?MeetingRunBudget $budget = null
     ): array;
 
     /**
+     * @param MeetingRunBudget|null $budget Shared accounting for the related-page request.
      * @return array<string, mixed>
      */
-    public function retrievePage(string $pageId): array;
+    public function retrievePage(string $pageId, ?MeetingRunBudget $budget = null): array;
 
-    /** @return array<int, array<string, mixed>> Flattened page blocks, including nested content. */
-    public function retrieveBlockChildren(string $blockId): array;
+    /**
+     * @param MeetingRunBudget|null $budget Shared request, block, nesting, and elapsed-time accounting.
+     * @return iterable<int, array<string, mixed>> Flattened blocks, iterated on demand when a budget is supplied.
+     */
+    public function retrieveBlockChildren(string $blockId, ?MeetingRunBudget $budget = null): iterable;
 
     /**
      * @param array<string, mixed> $properties

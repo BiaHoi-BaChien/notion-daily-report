@@ -7,6 +7,7 @@ namespace App;
 use App\Exception\ConfigException;
 use App\Exception\OpenAIException;
 use App\Exception\PropertyExtractionException;
+use App\Exception\ResourceBudgetExceededException;
 use DateTimeImmutable;
 use DateTimeZone;
 use Throwable;
@@ -123,7 +124,6 @@ final class DailyReportCommand
             $classified = $this->loadHealthComparisons($classified, $today, $runId);
             $brief = $this->buildReportBrief($contextBuilder, $today, $runId);
             $brief['source_status'] = $sourceStatus + ['各案件のタスク' => false];
-            $apiSendCount = $this->shouldSummarizeWithOpenAI($brief['meetings']) ? 1 : 0;
 
             $this->logger->info('daily_report_filtered', [
                 'run_id' => $runId,
@@ -136,7 +136,7 @@ final class DailyReportCommand
                 'filtered_before_classification_count' => $filteredBeforeClassificationCount,
                 'filtered_count' => count($classified),
                 'classification_counts' => $this->classificationCounts($classified),
-                'api_send_count' => $apiSendCount,
+                'api_send_count' => $brief['api_send_count'],
             ]);
 
             $report = $this->reportBuilder->renderSchedule($classified, $today, ReportBuilder::FORMAT_TEXT, $brief);
@@ -216,14 +216,20 @@ final class DailyReportCommand
     private function buildReportBrief(BriefContextBuilder $builder, DateTimeImmutable $today, string $runId): array
     {
         $brief = $builder->loadRecentMeetings($this->config, $today, $runId);
+        $brief['api_send_count'] = 0;
         $summary = null;
-        if ($brief['meetings'] !== [] && $this->isFeatureEnabled('openai') && $this->openAIClient?->isConfigured()) {
-            $this->logger->info('project_trends_summary_prepared', ['run_id' => $runId, 'meeting_count' => count($brief['meetings']), 'api_send_count' => 1]);
+        if ($this->shouldSummarizeWithOpenAI($brief['meetings'])) {
             try {
-                $summary = $this->openAIClient->summarizeProjectTrends(json_encode([
-                    'report_date' => $today->format('Y-m-d'),
-                    'meeting_notes' => array_values(array_map(static fn (array $note): array => array_diff_key($note, ['url' => true]), $brief['meetings'])),
-                ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
+                $prompt = BriefContextBuilder::projectTrendsPrompt($brief['meetings'], $today);
+                $brief['api_send_count'] = 1;
+                $this->logger->info('project_trends_summary_prepared', ['run_id' => $runId, 'meeting_count' => count($brief['meetings']), 'api_send_count' => 1]);
+                $summary = $this->openAIClient->summarizeProjectTrends($prompt);
+            } catch (ResourceBudgetExceededException $exception) {
+                $brief['project_trends_error'] = '議事録が処理上限を超えました。';
+                $this->logger->error('project_trends_budget_exhausted', [
+                    'run_id' => $runId,
+                    'resource' => $exception->resource(),
+                ]);
             } catch (Throwable $exception) {
                 $this->logger->error('project_trends_summary_failed', ['run_id' => $runId, 'exception_class' => $exception::class]);
             }

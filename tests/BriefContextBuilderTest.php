@@ -6,6 +6,7 @@ namespace Tests;
 
 use App\BriefContextBuilder;
 use App\Logger;
+use App\MeetingRunBudget;
 use App\NotionClientInterface;
 use App\PropertyExtractor;
 use App\ReportBuilder;
@@ -65,7 +66,7 @@ final class BriefContextBuilderTest extends TestCase
             self::assertSame('2026-09-12T00:00:00+07:00', $filter['and'][0]['created_time']['before']);
             self::assertSame('project-a', $filter['and'][1]['relation']['contains']);
             return true;
-        }), [['timestamp' => 'created_time', 'direction' => 'descending']])->willReturn([
+        }), [['timestamp' => 'created_time', 'direction' => 'descending']], MeetingRunBudget::MAX_MEETINGS, self::isInstanceOf(MeetingRunBudget::class))->willReturn([
             $this->page('boundary', '朝会（2026年8月29日）'),
             $this->page('old', '2026年8月28日 朝会'),
             $this->page('future', '2026/09/12 朝会'),
@@ -75,7 +76,7 @@ final class BriefContextBuilderTest extends TestCase
             $this->page('fallback', '日付なしの会議'),
         ]);
         $read = [];
-        $notion->method('retrieveBlockChildren')->willReturnCallback(static function (string $id) use (&$read): array {
+        $notion->method('retrieveBlockChildren')->willReturnCallback(static function (string $id, MeetingRunBudget $budget) use (&$read): array {
             $read[] = $id;
             return $id === 'fallback'
                 ? [['type' => 'table_row', 'table_row' => ['cells' => [[['plain_text' => '検証環境']], [['plain_text' => '変更あり']]]]]]
@@ -96,7 +97,7 @@ final class BriefContextBuilderTest extends TestCase
         $notion->expects(self::never())->method('queryDataSource');
         self::assertSame([], $this->builder($notion)->load(['meeting_notes' => $this->config()['meeting_notes']], [], $this->today(), 'test')['meetings']);
         $notion = $this->createMock(NotionClientInterface::class);
-        $notion->expects(self::once())->method('queryDataSource')->with('meetings')->willThrowException(new RuntimeException('unavailable'));
+        $notion->expects(self::once())->method('queryDataSource')->willThrowException(new RuntimeException('unavailable'));
         $brief = $this->builder($notion)->load($this->config(), $this->todayItems(), $this->today(), 'test');
         self::assertSame('取得不可', $brief['meeting_error']);
         self::assertSame([], $brief['meetings']);
@@ -174,19 +175,77 @@ final class BriefContextBuilderTest extends TestCase
     public function testRecentMeetingsIncludeProjectsWithoutTodaysScheduleAndUseMeetingDates(): void
     {
         $notion = $this->createMock(NotionClientInterface::class);
-        $notion->expects(self::once())->method('queryDataSource')->willReturnCallback(function ($id, $properties, $filter): array {
+        $sharedBudget = null;
+        $notion->expects(self::once())->method('queryDataSource')->willReturnCallback(function ($id, $properties, $filter, $sorts, $maxResults, $budget) use (&$sharedBudget): array {
             self::assertSame('meetings', $id);
             self::assertSame('2026-08-29T00:00:00+07:00', $filter['and'][1]['created_time']['on_or_after']);
             self::assertStringNotContainsString('relation', json_encode($filter));
+            self::assertSame([['timestamp' => 'created_time', 'direction' => 'descending']], $sorts);
+            self::assertSame(MeetingRunBudget::MAX_MEETINGS, $maxResults);
+            self::assertInstanceOf(MeetingRunBudget::class, $budget);
+            $sharedBudget = $budget;
             return [$this->page('recent', '2026年9月10日 共有会', 'other-project'), $this->page('old', '2026年8月28日 朝会'), $this->page('future', '2026年9月12日 朝会')];
         });
-        $notion->expects(self::once())->method('retrieveBlockChildren')->with('recent')->willReturn([
-            ['type' => 'paragraph', 'paragraph' => ['rich_text' => [['plain_text' => '案件Bは9月11日にリリース予定。']]]],
-        ]);
-        $notion->method('retrievePage')->willReturn(['properties' => ['Name' => ['type' => 'title', 'title' => [['plain_text' => '案件B']]]]]);
+        $notion->expects(self::once())->method('retrieveBlockChildren')->willReturnCallback(function (string $id, MeetingRunBudget $budget) use (&$sharedBudget): array {
+            self::assertSame('recent', $id);
+            self::assertSame($sharedBudget, $budget);
+            return [['type' => 'paragraph', 'paragraph' => ['rich_text' => [['plain_text' => '案件Bは9月11日にリリース予定。']]]]];
+        });
+        $notion->method('retrievePage')->willReturnCallback(function (string $id, MeetingRunBudget $budget) use (&$sharedBudget): array {
+            self::assertSame('other-project', $id);
+            self::assertSame($sharedBudget, $budget);
+            return ['properties' => ['Name' => ['type' => 'title', 'title' => [['plain_text' => '案件B']]]]];
+        });
         $brief = $this->builder($notion)->loadRecentMeetings($this->config(), $this->today(), 'test');
         self::assertSame(['recent'], array_keys($brief['meetings']));
         self::assertSame(['案件B'], $brief['meetings']['recent']['projects']);
+    }
+
+    public function testSkipsAnOversizedMeetingBeforeBuildingTheModelPrompt(): void
+    {
+        $notion = $this->createMock(NotionClientInterface::class);
+        $notion->method('queryDataSource')->willReturn([$this->page('oversized', '2026年9月10日 共有会')]);
+        $notion->method('retrieveBlockChildren')->willReturn([[
+            'type' => 'paragraph',
+            'paragraph' => ['rich_text' => [['plain_text' => str_repeat('a', MeetingRunBudget::MAX_MEETING_BYTES + 1)]]],
+        ]]);
+        $notion->expects(self::never())->method('retrievePage');
+
+        $brief = $this->builder($notion)->loadRecentMeetings($this->config(), $this->today(), 'test');
+
+        self::assertSame([], $brief['meetings']);
+        self::assertSame('議事録が処理上限を超えました。', $brief['project_trends_error']);
+    }
+
+    public function testOversizedNoteResponseDoesNotDiscardOtherMeetings(): void
+    {
+        $notion = $this->createStub(NotionClientInterface::class);
+        $notion->method('queryDataSource')->willReturn([
+            $this->page('large', '2026-09-10 共有会', ''), $this->page('small', '2026-09-10 朝会', ''),
+        ]);
+        $notion->method('retrieveBlockChildren')->willReturnCallback(static function (string $id): array {
+            if ($id === 'large') {
+                throw new \App\Exception\ResourceBudgetExceededException('single response byte');
+            }
+            return [['type' => 'paragraph', 'paragraph' => ['rich_text' => [['plain_text' => '通常の本文']]]]];
+        });
+        $brief = $this->builder($notion)->loadRecentMeetings($this->config(), $this->today(), 'test');
+        self::assertSame(['small'], array_keys($brief['meetings']));
+        self::assertSame('通常の本文', $brief['meetings']['small']['content']);
+    }
+
+    public function testProjectTrendsPromptHasAnExactAggregateCeiling(): void
+    {
+        $bounded = BriefContextBuilder::projectTrendsPrompt([
+            'note' => ['source_id' => 'note', 'content' => 'bounded', 'url' => 'https://www.notion.so/note'],
+        ], $this->today());
+        self::assertStringContainsString('bounded', $bounded);
+        self::assertStringNotContainsString('notion.so', $bounded);
+
+        $this->expectException(\App\Exception\ResourceBudgetExceededException::class);
+        BriefContextBuilder::projectTrendsPrompt([
+            'note' => ['source_id' => 'note', 'content' => str_repeat('a', MeetingRunBudget::MAX_PROMPT_BYTES)],
+        ], $this->today());
     }
 
     private function trendBrief(array $lines, array $projects = ['案件A']): array

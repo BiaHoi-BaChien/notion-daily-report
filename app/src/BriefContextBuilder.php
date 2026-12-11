@@ -6,6 +6,7 @@ namespace App;
 
 use App\Exception\OpenAIException;
 use App\Exception\PropertyExtractionException;
+use App\Exception\ResourceBudgetExceededException;
 use DateTimeImmutable;
 use DateTimeZone;
 use Throwable;
@@ -30,8 +31,12 @@ final class BriefContextBuilder
         if (trim((string) ($source['data_source_id'] ?? '')) === '') {
             return $brief;
         }
+        $budget = MeetingRunBudget::forProjectTrends();
         try {
-            $brief['meetings'] = $this->meetings($source, $items, $today);
+            $brief['meetings'] = $this->meetings($source, $items, $today, false, $budget);
+            if ($brief['meetings'] === [] && $budget->skippedMeetings() > 0) {
+                $brief['meeting_error'] = '取得不可（議事録が処理上限を超えました）';
+            }
         } catch (Throwable $exception) {
             $brief['meeting_error'] = '取得不可';
             $this->logger->error('brief_source_failed', [
@@ -49,16 +54,48 @@ final class BriefContextBuilder
         if (trim((string) ($source['data_source_id'] ?? '')) === '') {
             return ['meetings' => [], 'project_trends_error' => '議事録が未設定です。'];
         }
+        $budget = MeetingRunBudget::forProjectTrends();
         try {
-            return ['meetings' => $this->meetings($source, [], $today->setTimezone($this->timezone)->setTime(0, 0), true)];
+            $meetings = $this->meetings($source, [], $today->setTimezone($this->timezone)->setTime(0, 0), true, $budget);
+            $brief = ['meetings' => $meetings];
+            if ($meetings === [] && $budget->skippedMeetings() > 0) {
+                $brief['project_trends_error'] = '議事録が処理上限を超えました。';
+            }
+            return $brief;
+        } catch (ResourceBudgetExceededException $exception) {
+            $this->logger->error('project_trends_budget_exhausted', [
+                'run_id' => $runId,
+                'resource' => $exception->resource(),
+            ]);
+            return ['meetings' => [], 'project_trends_error' => '議事録が処理上限を超えました。'];
         } catch (Throwable $exception) {
             $this->logger->error('project_trends_source_failed', ['run_id' => $runId, 'exception_class' => $exception::class]);
             return ['meetings' => [], 'project_trends_error' => '議事録を取得できませんでした。'];
         }
     }
 
-    private function meetings(array $source, array $items, DateTimeImmutable $today, bool $allProjects = false): array
+    public static function projectTrendsPrompt(array $meetings, DateTimeImmutable $today): string
     {
+        $prompt = json_encode([
+            'report_date' => $today->format('Y-m-d'),
+            'meeting_notes' => array_values(array_map(
+                static fn (array $note): array => array_diff_key($note, ['url' => true]),
+                $meetings
+            )),
+        ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+        MeetingRunBudget::assertPromptWithinLimits($prompt);
+        return $prompt;
+    }
+
+    private function meetings(
+        array $source,
+        array $items,
+        DateTimeImmutable $today,
+        bool $allProjects,
+        MeetingRunBudget $budget
+    ): array
+    {
+        $this->projectNames = [];
         $projectIds = [];
         foreach ($items as $item) {
             if (($item['classification'] ?? '') === 'today'
@@ -83,9 +120,17 @@ final class BriefContextBuilder
         } else {
             $conditions[] = count($projectFilters) === 1 ? $projectFilters[0] : ['or' => $projectFilters];
         }
-        $pages = $this->notion->queryDataSource($source['data_source_id'], [], ['and' => $conditions], [['timestamp' => 'created_time', 'direction' => 'descending']]);
+        $pages = $this->notion->queryDataSource(
+            $source['data_source_id'],
+            [],
+            ['and' => $conditions],
+            [['timestamp' => 'created_time', 'direction' => 'descending']],
+            MeetingRunBudget::MAX_MEETINGS,
+            $budget
+        );
         $notes = [];
         foreach ($pages as $page) {
+            $budget->consumeMeeting();
             $note = $this->extractor->extract($page, $source);
             if (!$allProjects && array_intersect($projectIds, $note['project_relation_ids']) === []) {
                 continue;
@@ -98,53 +143,75 @@ final class BriefContextBuilder
             if ($id === '') {
                 throw new PropertyExtractionException('Meeting page ID is missing.');
             }
-            $lines = [];
-            foreach ($this->notion->retrieveBlockChildren($id) as $block) {
-                $type = $block['type'] ?? '';
-                if ($type === 'unsupported') {
-                    throw new PropertyExtractionException('Unsupported meeting content.');
+            try {
+                $content = $this->meetingContent($id, $allProjects, $budget);
+                if ($content === '') {
+                    continue;
                 }
-                $content = $block[$type] ?? [];
-                $cells = $type === 'table_row' ? ($content['cells'] ?? []) : [$content['rich_text'] ?? []];
-                $text = implode(' | ', array_map(static fn (array $chunks): string =>
-                    implode('', array_map(static fn (array $chunk): string =>
-                        (string) ($chunk['plain_text'] ?? $chunk['text']['content'] ?? ''), $chunks
-                    )), $cells
-                ));
-                if ($text !== '') {
-                    $prefix = $type === 'to_do' ? (($content['checked'] ?? false) ? '[x] ' : '[ ] ') : '';
-                    if ($allProjects && $prefix === '[x] ') {
-                        $text = preg_replace('/\R/u', "\n[x] ", $text);
-                    }
-                    $lines[] = $prefix . $text;
-                }
-            }
-            if ($lines !== []) {
-                $notes[$id] = [
+                $meeting = [
                     'source_id' => $id,
                     'title' => $note['title'],
                     'date' => $sourceDate['date'],
                     'date_label' => $sourceDate['label'],
                     'url' => $note['url'],
-                    'content' => implode("\n", $lines),
+                    'content' => $content,
                 ];
                 if ($allProjects) {
                     $property = $page['properties'][$source['project_property'] ?? ''] ?? [];
-                    $notes[$id] += $this->meetingProjects($note, is_array($property) ? $property : []);
+                    $meeting += $this->meetingProjects($note, is_array($property) ? $property : [], $budget);
                 }
+                $budget->retainMeeting(json_encode($meeting, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
+                $notes[$id] = $meeting;
+            } catch (ResourceBudgetExceededException $exception) {
+                if (!in_array($exception->resource(), ['meeting byte', 'single response byte'], true)) {
+                    throw $exception;
+                }
+                $budget->recordSkippedMeeting();
+                $this->logger->info('project_trends_meeting_skipped', ['page_id' => $id, 'resource' => $exception->resource()]);
             }
         }
         uasort($notes, static fn (array $a, array $b): int => [$b['date'], $b['source_id']] <=> [$a['date'], $a['source_id']]);
         return $notes;
     }
 
-    private function meetingProjects(array $note, array $property): array
+    private function meetingContent(string $id, bool $markCompletedLines, MeetingRunBudget $budget): string
+    {
+        $lines = [];
+        $contentBytes = 0;
+        foreach ($this->notion->retrieveBlockChildren($id, $budget) as $block) {
+            $budget->assertActive();
+            $type = $block['type'] ?? '';
+            if ($type === 'unsupported') {
+                throw new PropertyExtractionException('Unsupported meeting content.');
+            }
+            $content = $block[$type] ?? [];
+            $cells = $type === 'table_row' ? ($content['cells'] ?? []) : [$content['rich_text'] ?? []];
+            $text = implode(' | ', array_map(static fn (array $chunks): string =>
+                implode('', array_map(static fn (array $chunk): string =>
+                    (string) ($chunk['plain_text'] ?? $chunk['text']['content'] ?? ''), $chunks
+                )), $cells
+            ));
+            if ($text !== '') {
+                $prefix = $type === 'to_do' ? (($content['checked'] ?? false) ? '[x] ' : '[ ] ') : '';
+                if ($markCompletedLines && $prefix === '[x] ') {
+                    $text = preg_replace('/\R/u', "\n[x] ", $text);
+                }
+                $line = $prefix . $text;
+                $contentBytes += strlen($line) + ($lines === [] ? 0 : 1);
+                $budget->assertMeetingBytes($contentBytes);
+                $lines[] = $line;
+            }
+        }
+        return implode("\n", $lines);
+    }
+
+    private function meetingProjects(array $note, array $property, MeetingRunBudget $budget): array
     {
         $type = $property['type'] ?? '';
         $names = [];
         $single = false;
         if ($type === 'relation' && is_array($property['relation'] ?? null)) {
-            $names = $this->relatedProjectNames($note['project_relation_ids']);
+            $names = $this->relatedProjectNames($note['project_relation_ids'], $budget);
             // The API may include only the first page of relations, or a title may be unreadable.
             $single = count($property['relation']) === 1 && ($property['has_more'] ?? false) === false;
         } elseif ($type === 'multi_select' && is_array($property['multi_select'] ?? null)) {
@@ -165,7 +232,7 @@ final class BriefContextBuilder
         ];
     }
 
-    private function relatedProjectNames(array $relationIds): array
+    private function relatedProjectNames(array $relationIds, MeetingRunBudget $budget): array
     {
         $names = [];
         foreach ($relationIds as $id) {
@@ -175,7 +242,9 @@ final class BriefContextBuilder
             }
             $resolved = [];
             try {
-                $page = $this->notion->retrievePage($id);
+                $page = $this->notion->retrievePage($id, $budget);
+            } catch (ResourceBudgetExceededException $exception) {
+                throw $exception;
             } catch (Throwable $exception) {
                 $this->projectNames[$id] = [];
                 $this->logger->error('project_trends_project_failed', ['page_id' => $id, 'exception_class' => $exception::class]);
@@ -202,7 +271,7 @@ final class BriefContextBuilder
             return $brief;
         }
         if ($json === null) {
-            $brief['project_trends_error'] = '要約を取得できませんでした。';
+            $brief['project_trends_error'] ??= '要約を取得できませんでした。';
             return $brief;
         }
         try {

@@ -1115,6 +1115,37 @@ final class DailyReportCommandTest extends TestCase
         }
     }
 
+    public function testAggregateMeetingLimitSkipsOpenAIAndDeliversTheSchedule(): void
+    {
+        $tz = new DateTimeZone('Asia/Ho_Chi_Minh');
+        $config = $this->config();
+        $config['meeting_notes'] = ['name' => '議事録', 'role' => '案件動向', 'data_source_id' => 'meetings',
+            'date_property' => '期限', 'title_property' => 'Name', 'project_property' => 'Project'];
+        $meetings = [];
+        foreach (range(1, 10) as $index) {
+            $meetings[] = $this->page('Meeting ' . $index, '2026-04-16', null);
+        }
+        $notion = new StubNotionClient(['source-id' => [$this->page('Today task', '2026-04-16', null)], 'meetings' => $meetings]);
+        foreach ($meetings as $page) {
+            $notion->blockChildren[$page['id']] = [['type' => 'paragraph',
+                'paragraph' => ['rich_text' => [['plain_text' => str_repeat('議事録', 1400)]]]]];
+        }
+        $openai = new StubOpenAIClient('');
+        $slack = new StubSlackNotifier();
+        $logPath = tempnam(sys_get_temp_dir(), 'meeting-budget-');
+        self::assertIsString($logPath);
+        try {
+            $command = new DailyReportCommand($config, $notion, new PropertyExtractor($tz), new DateFilter($tz), new ReportBuilder($tz),
+                new Logger($logPath, $tz), $tz, false, $slack, $openai);
+            self::assertSame(0, $command->run(['daily_report.php', '--date=2026-04-16']));
+        } finally {
+            unlink($logPath);
+        }
+        self::assertSame(0, $openai->trendCalls);
+        self::assertStringContainsString('処理上限', $slack->sentText);
+        self::assertStringContainsString('Today task', $slack->sentText);
+    }
+
     public function testSwitchesDisableOpenAISlackAndMail(): void
     {
         $timezone = new DateTimeZone('Asia/Ho_Chi_Minh');
@@ -2069,7 +2100,8 @@ final class StubNotionClient implements NotionClientInterface
         array $filterPropertyIds = [],
         array $filter = [],
         array $sorts = [],
-        ?int $maxResults = null
+        ?int $maxResults = null,
+        ?\App\MeetingRunBudget $budget = null
     ): array {
         $this->queries[] = [
             'data_source_id' => $dataSourceId,
@@ -2091,14 +2123,14 @@ final class StubNotionClient implements NotionClientInterface
         return $maxResults === null ? $result : array_slice($result, 0, $maxResults);
     }
 
-    public function retrievePage(string $pageId): array
+    public function retrievePage(string $pageId, ?\App\MeetingRunBudget $budget = null): array
     {
         return $this->relatedPages[$pageId] ?? [];
     }
 
     public array $blockChildren = [];
 
-    public function retrieveBlockChildren(string $blockId): array
+    public function retrieveBlockChildren(string $blockId, ?\App\MeetingRunBudget $budget = null): array
     {
         return $this->blockChildren[$blockId] ?? [];
     }

@@ -105,13 +105,51 @@ final class ConfigTest extends TestCase
         }
     }
 
-    public function testEnvExampleDoesNotContainHealthDataSourceIds(): void
+    public function testBirthdaySourceRequiresExplicitDataSourceId(): void
+    {
+        $key = 'BIRTHDAY_NOTION_DATA_SOURCE_ID';
+        $original = array_intersect_key($_ENV, [$key => true]);
+        $originalProcessValue = getenv($key);
+
+        try {
+            unset($_ENV[$key]);
+            putenv($key);
+
+            $config = require dirname(__DIR__) . '/app/config/app.php';
+
+            self::assertNotContains('誕生日', array_column($config['sources'], 'name'));
+
+            $_ENV[$key] = '   ';
+            $config = require dirname(__DIR__) . '/app/config/app.php';
+            self::assertNotContains('誕生日', array_column($config['sources'], 'name'));
+
+            $_ENV[$key] = 'birthday-source';
+            $config = require dirname(__DIR__) . '/app/config/app.php';
+            $sources = array_column($config['sources'], null, 'name');
+
+            self::assertSame('birthday-source', $sources['誕生日']['data_source_id'] ?? null);
+            self::assertTrue($sources['誕生日']['annual'] ?? false);
+            self::assertSame(['在職中'], $sources['誕生日']['include_statuses'] ?? null);
+        } finally {
+            unset($_ENV[$key]);
+            $_ENV += $original;
+
+            if ($originalProcessValue === false) {
+                putenv($key);
+            } else {
+                putenv($key . '=' . $originalProcessValue);
+            }
+        }
+    }
+
+    public function testEnvExampleDoesNotContainHealthOrBirthdayDataSourceIds(): void
     {
         $example = (string) file_get_contents(dirname(__DIR__) . '/.env.example');
 
         self::assertStringContainsString('NOTION_WEIGHT_DATA_SOURCE_ID=', $example);
         self::assertStringContainsString('NOTION_STEPS_DATA_SOURCE_ID=', $example);
         self::assertStringContainsString('NOTION_VITAL_DATA_SOURCE_ID=', $example);
+        self::assertMatchesRegularExpression('/^BIRTHDAY_NOTION_DATA_SOURCE_ID=\r?$/m', $example);
         self::assertStringNotContainsString('37e84dd4-00e3-8060-95e9-000bd24c6f26', $example);
         self::assertStringNotContainsString('36784dd4-00e3-8092-9ff9-000b5a49edec', $example);
         self::assertStringNotContainsString('ff8e22e8-33ff-443d-b214-916b96725aad', $example);

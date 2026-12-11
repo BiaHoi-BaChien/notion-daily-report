@@ -145,7 +145,7 @@ final class NotionReportTest extends TestCase
             $openai->expects(self::once())->method('summarizeProjectTrends')->willReturnCallback(function (string $input): string {
                 self::assertStringNotContainsString('73.4', $input);
                 self::assertStringNotContainsString('4029', $input);
-                return json_encode(['project_trends' => [['project' => '案件A', 'timing' => '10/29', 'text' => 'リリース予定。', 'start_date' => '2026-10-29', 'end_date' => '2026-10-29', 'source_id' => 'meeting', 'evidence' => '案件Aは10月29日にリリース予定。']]]);
+                return json_encode(['project_trends' => [['source_id' => 'meeting', 'evidence' => '案件Aは10月29日にリリース予定。']]]);
             });
             $queries = [];
             $notion->method('queryDataSource')->willReturnCallback(function (string $id, array $properties, array $filter) use (&$queries): array {
@@ -164,7 +164,7 @@ final class NotionReportTest extends TestCase
                 $json = json_encode($blocks, JSON_UNESCAPED_UNICODE);
                 self::assertStringContainsString('↘（前回比 −1.2kg）', $json);
                 self::assertStringContainsString('↗（前日比 ＋4,029歩）', $json);
-                self::assertStringContainsString('リリース予定。', $json);
+                self::assertStringContainsString('10/29｜案件Aは10月29日にリリース予定。', $markdown);
                 self::assertStringContainsString('https:\/\/www.notion.so\/meeting', $json);
                 self::assertStringNotContainsString('今日の要点', $json);
                 self::assertSame(4, substr_count($markdown, '<callout icon="">'));

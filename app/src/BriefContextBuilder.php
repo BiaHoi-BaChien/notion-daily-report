@@ -113,6 +113,9 @@ final class BriefContextBuilder
                 ));
                 if ($text !== '') {
                     $prefix = $type === 'to_do' ? (($content['checked'] ?? false) ? '[x] ' : '[ ] ') : '';
+                    if ($allProjects && $prefix === '[x] ') {
+                        $text = preg_replace('/\R/u', "\n[x] ", $text);
+                    }
                     $lines[] = $prefix . $text;
                 }
             }
@@ -126,7 +129,8 @@ final class BriefContextBuilder
                     'content' => implode("\n", $lines),
                 ];
                 if ($allProjects) {
-                    $notes[$id]['projects'] = $this->meetingProjectNames($note);
+                    $property = $page['properties'][$source['project_property'] ?? ''] ?? [];
+                    $notes[$id] += $this->meetingProjects($note, is_array($property) ? $property : []);
                 }
             }
         }
@@ -134,10 +138,37 @@ final class BriefContextBuilder
         return $notes;
     }
 
-    private function meetingProjectNames(array $note): array
+    private function meetingProjects(array $note, array $property): array
     {
-        $names = trim((string) ($note['project'] ?? '')) === '' ? [] : [$note['project']];
-        foreach ($note['project_relation_ids'] ?? [] as $id) {
+        $type = $property['type'] ?? '';
+        $names = [];
+        $single = false;
+        if ($type === 'relation' && is_array($property['relation'] ?? null)) {
+            $names = $this->relatedProjectNames($note['project_relation_ids']);
+            // The API may include only the first page of relations, or a title may be unreadable.
+            $single = count($property['relation']) === 1 && ($property['has_more'] ?? false) === false;
+        } elseif ($type === 'multi_select' && is_array($property['multi_select'] ?? null)) {
+            foreach ($property['multi_select'] as $option) {
+                $name = $option['name'] ?? null;
+                if (is_string($name) && trim($name) !== '') {
+                    $names[] = trim($name);
+                }
+            }
+            $single = count($property['multi_select']) === 1;
+        } elseif ($note['project'] !== null) {
+            $names[] = $note['project'];
+            $single = in_array($type, ['select', 'status'], true);
+        }
+        return [
+            'projects' => array_values(array_unique($names)),
+            'sole_project' => $single && count($names) === 1 ? $names[0] : null,
+        ];
+    }
+
+    private function relatedProjectNames(array $relationIds): array
+    {
+        $names = [];
+        foreach ($relationIds as $id) {
             if (isset($this->projectNames[$id])) {
                 array_push($names, ...$this->projectNames[$id]);
                 continue;
@@ -161,7 +192,7 @@ final class BriefContextBuilder
             $this->projectNames[$id] = $resolved;
             array_push($names, ...$resolved);
         }
-        return array_values(array_unique($names));
+        return $names;
     }
 
     public function applyProjectTrends(?string $json, array $brief, DateTimeImmutable $today, string $runId): array
@@ -205,36 +236,85 @@ final class BriefContextBuilder
 
     private function validateProjectTrend(mixed $trend, array $meetings, DateTimeImmutable $today): ?array
     {
-        if (!$trend instanceof \stdClass || !is_string($trend->source_id ?? null) || !isset($meetings[$trend->source_id])) {
-            throw new OpenAIException('Invalid project trend source.');
+        if (!$trend instanceof \stdClass || !is_string($trend->source_id ?? null)
+            || !isset($meetings[$trend->source_id]) || count(get_object_vars($trend)) !== 2
+        ) {
+            throw new OpenAIException('Invalid project trend selection.');
         }
         $note = $meetings[$trend->source_id];
-        $project = $this->summaryText($trend->project ?? null);
-        $timing = $this->summaryText($trend->timing ?? null);
-        $text = $this->summaryText($trend->text ?? null);
-        $evidence = $trend->evidence ?? null;
-        if (!is_string($evidence) || trim($evidence) === '' || !str_contains($note['content'], $evidence)
-            || !str_contains($note['title'] . '\n' . $note['content'] . '\n' . implode('\n', $note['projects'] ?? []), $project)
-            || preg_match('/本日|今日|明日|昨日|今週|来週|再来週|来月|来年/u', $timing . $text)
-        ) {
-            throw new OpenAIException('Project trend is not grounded in its source.');
+        $evidence = $this->summaryText($trend->evidence ?? null);
+        $lines = array_map('trim', preg_split('/\R/u', $note['content']));
+        $positions = array_keys($lines, $evidence, true);
+        if ($positions === []) {
+            throw new OpenAIException('Selected line does not exist in its source.');
         }
-        $dates = [];
-        foreach (['start_date', 'end_date'] as $key) {
-            $value = $trend->$key ?? null;
-            $parsed = is_string($value) ? DateTimeImmutable::createFromFormat('!Y-m-d', $value, $this->timezone) : false;
-            if (!$parsed || $parsed->format('Y-m-d') !== $value) {
-                throw new OpenAIException('Invalid project trend date.');
-            }
-            $dates[$key] = $value;
-        }
-        if ($dates['start_date'] > $dates['end_date']) {
-            throw new OpenAIException('Invalid project trend date range.');
-        }
-        if ($dates['end_date'] < $today->setTimezone($this->timezone)->format('Y-m-d')) {
+        // A repeated line can occur under different project headings in the same note.
+        if (count($positions) !== 1) {
             return null;
         }
-        return ['project' => $project, 'timing' => $timing, 'text' => $text, 'source' => $note] + $dates;
+        $line = $lines[$positions[0]];
+        if (preg_match('/^\[x\]|[。！？!?]\s*\S|[;；|｜]/iu', $line)
+            || preg_match('/中止|キャンセル|取[り]?消[しす]|取り[止や]め|見送[りるっ]|白紙|延期|実施済|完了済|予定だった|予定[はが]?な[いし]|実施しない/u', $line)
+            || preg_match('/(?:完了|済み|(?:完了|終了|実施|納品|リリース|公開|移行|開催|提出)(?:した|しました)|終わった|終わりました)[。！]?\z/u', $line)
+        ) {
+            return null;
+        }
+
+        $project = $this->trendProject($line, $lines[$positions[0] - 1] ?? '', $note);
+        if ($project === null) {
+            return null;
+        }
+        $source = DateTimeImmutable::createFromFormat('!Y-m-d', $note['date'], $this->timezone);
+        if (!$source || $source->format('Y-m-d') !== $note['date']) {
+            throw new OpenAIException('Invalid meeting date.');
+        }
+        $schedule = ProjectTrendSchedule::fromEvidence($line, $source);
+        if ($schedule === null || $schedule['end_date'] < $today->setTimezone($this->timezone)->format('Y-m-d')) {
+            return null;
+        }
+        return ['project' => $project, 'text' => $line, 'source' => $note] + $schedule;
+    }
+
+    private function trendProject(string $line, string $previous, array $note): ?string
+    {
+        $body = preg_replace('/^(?:\[\s*\]|[-*・])\s*/u', '', $line);
+        $projects = $note['projects'] ?? [];
+        $mentioned = array_values(array_filter($projects, static fn (string $name): bool => str_contains($body, $name)));
+        if (count($mentioned) > 1) {
+            return null;
+        }
+        $name = $mentioned[0] ?? null;
+        if ($name !== null) {
+            $literal = preg_quote($name, '/');
+            if (preg_match('/^(?:【' . $literal . '】|' . $literal . '\s*(?:では|は|が|[：:]))/u', $body, $label)) {
+                return str_contains(substr($body, strlen($label[0])), '案件') ? null : $name;
+            }
+        }
+        // Without project metadata, accept identifiers such as 案件A, not arbitrary sentence subjects.
+        $identifier = '案件[A-Za-z0-9Ａ-Ｚａ-ｚ０-９_-]+';
+        if (preg_match('/^(?:【(' . $identifier . ')】|(' . $identifier . ')\s*(?:では|は|が|[：:]))/u', $body, $label)) {
+            $explicit = $label[1] !== '' ? $label[1] : $label[2];
+            return $projects === [] && substr_count($body, '案件') === 1 ? $explicit : null;
+        }
+        // A colon introduces an explicit label in any script. A clock such as 明日15:00 has no label.
+        $withoutClocks = preg_replace('/[0-9０-９]{1,2}[：:][0-9０-９]{2}(?![\p{N}年月日])/u', '', $body);
+        if (str_contains($body, '案件') || preg_match('/^(?:【|[^、。，,！？!?;；:：]+[：:])/u', $withoutClocks)
+            || preg_match('/^(?:[A-Za-z][\w-]*|[\p{Katakana}ー]+)\s*(?:では|は|が)/u', $body)
+        ) {
+            return null;
+        }
+        $context = $note['sole_project'] ?? null;
+        foreach ($projects as $name) {
+            if (in_array($previous, [$name, '【' . $name . '】', $name . '：', $name . ':'], true)
+                || preg_match('/^#{1,6}\s+' . preg_quote($name, '/') . '$/u', $previous)
+            ) {
+                return $mentioned === [] || $mentioned[0] === $name ? $name : null;
+            }
+        }
+        if (preg_match('/^(?:#{1,6}\s+|【|.*[：:]$|' . $identifier . '$)/u', $previous)) {
+            return null;
+        }
+        return $mentioned === [] || $mentioned[0] === $context ? $context : null;
     }
 
     private function sourceDate(array $note): array

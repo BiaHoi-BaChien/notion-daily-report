@@ -189,25 +189,170 @@ final class BriefContextBuilderTest extends TestCase
         self::assertSame(['案件B'], $brief['meetings']['recent']['projects']);
     }
 
-    public function testProjectTrendsValidateEvidenceProjectDatesAndCount(): void
+    private function trendBrief(array $lines, array $projects = ['案件A']): array
+    {
+        return ['meetings' => ['note' => [
+            'title' => '共有会', 'date' => '2026-09-10', 'date_label' => '2026-09-10',
+            'content' => implode("\n", $lines), 'projects' => $projects, 'url' => 'https://www.notion.so/note',
+            'sole_project' => count($projects) === 1 ? $projects[0] : null,
+        ]]];
+    }
+
+    private function applyTrendSelections(array $brief, array $selections): array
     {
         $builder = $this->builder($this->createMock(NotionClientInterface::class));
-        $brief = ['meetings' => ['note' => ['title' => '共有会', 'date_label' => '2026-09-10', 'content' => '案件Aは9月11日にリリース予定。', 'projects' => ['案件A'], 'url' => 'https://www.notion.so/note']]];
-        $trend = ['project' => '案件A', 'timing' => '9/11', 'text' => 'リリース予定。', 'start_date' => '2026-09-11', 'end_date' => '2026-09-11', 'source_id' => 'note', 'evidence' => '案件Aは9月11日にリリース予定。'];
-        $apply = fn ($trends): array => $builder->applyProjectTrends(json_encode(['project_trends' => $trends]), $brief, $this->today(), 'test');
-        $result = $apply([$trend, $trend]);
+        return $builder->applyProjectTrends(
+            json_encode(['project_trends' => $selections], JSON_THROW_ON_ERROR),
+            $brief,
+            $this->today(),
+            'test'
+        );
+    }
+
+    public function testCompletedTodoRemainsCompletedWhenItsSecondLineIsSelected(): void
+    {
+        $notion = $this->createMock(NotionClientInterface::class);
+        $notion->method('queryDataSource')->willReturn([$this->page('note', '2026年9月10日 朝会', '')]);
+        $notion->method('retrieveBlockChildren')->with('note')->willReturn([
+            ['type' => 'to_do', 'to_do' => [
+                'checked' => true,
+                'rich_text' => [['plain_text' => "リリース準備\n案件Aは9月18日に動作確認予定。"]],
+            ]],
+        ]);
+        $brief = $this->builder($notion)->loadRecentMeetings($this->config(), $this->today(), 'test');
+        $lines = explode("\n", $brief['meetings']['note']['content']);
+        self::assertCount(2, $lines);
+        $result = $this->applyTrendSelections($brief, [['source_id' => 'note', 'evidence' => $lines[1]]]);
+        self::assertSame([], $result['project_trends']);
+        self::assertArrayNotHasKey('project_trends_error', $result);
+    }
+
+    public function testProjectTrendsKeepValidSelectionAndSourceWhenOtherSelectionsAreInvalidOrRepeated(): void
+    {
+        $line = '案件Aは9月11日にリリース予定（承認待ち）。';
+        $brief = $this->trendBrief([$line], ['案件A', '案件B']);
+        $selection = ['source_id' => 'note', 'evidence' => $line];
+        $result = $this->applyTrendSelections($brief, [
+            $selection, ['source_id' => 'unknown', 'evidence' => $line], $selection,
+        ]);
+        self::assertArrayNotHasKey('project_trends_error', $result);
         self::assertCount(1, $result['project_trends']);
-        self::assertSame($brief['meetings']['note'], $result['project_trends'][0]['source']);
-        $partial = $apply([$trend, array_replace($trend, ['source_id' => 'invented'])]);
-        self::assertCount(1, $partial['project_trends']);
-        self::assertArrayNotHasKey('project_trends_error', $partial);
-        foreach ([['source_id' => 'invented'], ['project' => '存在しない案件'], ['evidence' => '架空の根拠'], ['start_date' => '2026-02-30'], ['start_date' => '2026-09-12'], ['timing' => '明日'], ['text' => '来週リリース'], ['text' => '<script>']] as $change) {
-            $result = $apply([array_replace($trend, $change)]);
-            self::assertSame([], $result['project_trends']);
-            self::assertArrayHasKey('project_trends_error', $result);
-        }
-        self::assertArrayHasKey('project_trends_error', $apply(array_fill(0, 6, $trend)));
-        self::assertSame([], $apply([array_replace($trend, ['start_date' => '2026-09-10', 'end_date' => '2026-09-10'])])['project_trends']);
+        $trend = $result['project_trends'][0];
+        self::assertSame('案件A', $trend['project']);
+        self::assertSame('9/11', $trend['timing']);
+        self::assertSame('2026-09-11', $trend['start_date']);
+        self::assertSame('2026-09-11', $trend['end_date']);
+        self::assertSame($line, $trend['text']);
+        self::assertSame($brief['meetings']['note'], $trend['source']);
+
+        $missing = $this->applyTrendSelections($brief, [['source_id' => 'note', 'evidence' => '別の議事録の予定。']]);
+        self::assertSame([], $missing['project_trends']);
+        self::assertArrayHasKey('project_trends_error', $missing);
+        self::assertArrayHasKey('project_trends_error', $this->applyTrendSelections($brief, array_fill(0, 6, $selection)));
+
+        $builder = $this->builder($this->createMock(NotionClientInterface::class));
         self::assertArrayHasKey('project_trends_error', $builder->applyProjectTrends(null, $brief, $this->today(), 'test'));
+    }
+
+    public function testProjectTrendsUseTheWholeLineAndOmitCanceledAndAmbiguousEvents(): void
+    {
+        $canceled = '案件Aは9月18日に移行予定だったが中止。';
+        $combined = '案件Aは9月16日に設計レビュー、案件Bは9月18日に移行予定。';
+        $brief = $this->trendBrief([$canceled, $combined], ['案件A', '案件B']);
+        foreach ([$canceled, '案件Aは9月18日に移行予定', $combined, '案件Bは9月18日に移行予定。'] as $evidence) {
+            $result = $this->applyTrendSelections($brief, [['source_id' => 'note', 'evidence' => $evidence]]);
+            self::assertSame([], $result['project_trends'], $evidence);
+        }
+    }
+
+    public function testProjectTrendsDeriveDatesFromTheSourceLine(): void
+    {
+        $cases = [
+            ['案件Aは顧客から依頼を受け、9月18日に納品予定。', '2026-09-18', '2026-09-18', '9/18'],
+            ['案件Aは9月18日に2時間のレビューを実施予定。', '2026-09-18', '2026-09-18', '9/18'],
+            ['案件Aは来週レビュー予定。', '2026-09-14', '2026-09-20', '9/14〜9/20'],
+            ['案件Aは9月18日〜9月20日に移行予定。', '2026-09-18', '2026-09-20', '9/18〜9/20'],
+        ];
+        foreach ($cases as [$line, $start, $end, $timing]) {
+            $result = $this->applyTrendSelections($this->trendBrief([$line]), [['source_id' => 'note', 'evidence' => $line]]);
+            self::assertCount(1, $result['project_trends'], $line);
+            $trend = $result['project_trends'][0];
+            self::assertSame([$start, $end, $timing], [$trend['start_date'], $trend['end_date'], $trend['timing']], $line);
+        }
+
+        $past = '案件Aは2025年9月18日に移行。';
+        $result = $this->applyTrendSelections($this->trendBrief([$past]), [['source_id' => 'note', 'evidence' => $past]]);
+        self::assertSame([], $result['project_trends']);
+    }
+
+    public function testProjectTrendsResolveProjectContextWithoutRewritingTheAction(): void
+    {
+        $line = '9月18日に納品予定。';
+        foreach ([
+            [$this->trendBrief([$line], ['案件A']), '案件A'],
+            [$this->trendBrief(['案件A', '9月16日にレビュー予定。', '案件B', $line], ['案件A', '案件B']), '案件B'],
+        ] as [$brief, $expectedProject]) {
+            $result = $this->applyTrendSelections($brief, [['source_id' => 'note', 'evidence' => $line]]);
+            self::assertCount(1, $result['project_trends']);
+            self::assertSame($expectedProject, $result['project_trends'][0]['project']);
+            self::assertSame($line, $result['project_trends'][0]['text']);
+        }
+
+        $ambiguous = $this->trendBrief([$line], ['案件A', '案件B']);
+        self::assertSame([], $this->applyTrendSelections($ambiguous, [['source_id' => 'note', 'evidence' => $line]])['project_trends']);
+    }
+
+    public function testProjectTrendsSkipConflictingLabelsAndDuplicateLines(): void
+    {
+        $event = '9月18日に納品予定。';
+        $anotherProject = '案件Aは内容を確認、案件Bは9月18日に納品予定。';
+        $foreignLabel = '【別案件】9月18日に納品予定。';
+        foreach ([
+            [[$anotherProject], ['案件A'], $anotherProject],
+            [[$foreignLabel], ['案件A'], $foreignLabel],
+            [['案件B', $event], ['案件A'], $event],
+            [['案件A', $event, '案件B', $event], ['案件A', '案件B'], $event],
+            [['[x] ' . $event], ['案件A'], '[x] ' . $event],
+        ] as [$lines, $projects, $selected]) {
+            $result = $this->applyTrendSelections($this->trendBrief($lines, $projects), [['source_id' => 'note', 'evidence' => $selected]]);
+            self::assertSame([], $result['project_trends'], $selected);
+        }
+    }
+
+    public function testJapaneseProjectLabelsDetermineWhetherASoleRelationCanBeUsed(): void
+    {
+        $event = '9月18日に納品予定。';
+        foreach (['：', ':'] as $colon) {
+            $foreignLine = 'ベータ' . $colon . $event;
+            $qualifiedLabel = 'ベータ（移行）' . $colon . $event;
+            $knownLine = 'アルファ' . $colon . $event;
+            $clockLine = '明日15' . $colon . '00に納品予定。';
+            $brief = $this->trendBrief([$foreignLine, 'ベータ' . $colon, $event, $knownLine, $qualifiedLabel, $clockLine], ['アルファ']);
+            $result = $this->applyTrendSelections($brief, [
+                ['source_id' => 'note', 'evidence' => $foreignLine],
+                ['source_id' => 'note', 'evidence' => $event],
+                ['source_id' => 'note', 'evidence' => $knownLine],
+                ['source_id' => 'note', 'evidence' => $qualifiedLabel],
+                ['source_id' => 'note', 'evidence' => $clockLine],
+            ]);
+            self::assertSame([$knownLine, $clockLine], array_column($result['project_trends'], 'text'));
+            self::assertSame(['アルファ', 'アルファ'], array_column($result['project_trends'], 'project'));
+        }
+    }
+
+    public function testARecordedDecisionCanDescribeAFutureAction(): void
+    {
+        $planned = '案件Aは9月18日にリリースすることにした。';
+        $decided = '案件Aは9月19日に移行することを決定しました。';
+        $finished = '案件Aは9月11日にレビューを実施しました。';
+        $brief = $this->trendBrief([$planned, $decided, $finished]);
+        $brief['meetings']['note']['date'] = '2026-09-11';
+        $result = $this->applyTrendSelections($brief, [
+            ['source_id' => 'note', 'evidence' => $planned],
+            ['source_id' => 'note', 'evidence' => $decided],
+            ['source_id' => 'note', 'evidence' => $finished],
+        ]);
+        self::assertSame([$planned, $decided], array_column($result['project_trends'], 'text'));
+        self::assertSame(['2026-09-18', '2026-09-19'], array_column($result['project_trends'], 'start_date'));
     }
 }

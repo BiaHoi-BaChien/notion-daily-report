@@ -255,7 +255,7 @@ final class BriefContextBuilder
         $line = $lines[$positions[0]];
         if (preg_match('/^\[x\]|[。！？!?]\s*\S|[;；|｜]/iu', $line)
             || preg_match('/中止|キャンセル|取[り]?消[しす]|取り[止や]め|見送[りるっ]|白紙|延期|実施済|完了済|予定だった|予定[はが]?な[いし]|実施しない/u', $line)
-            || preg_match('/(?:完了|済み|しました|[しっ]た)[。！]?\z/u', $line)
+            || preg_match('/(?:完了|済み|(?:完了|終了|実施|納品|リリース|公開|移行|開催|提出)(?:した|しました)|終わった|終わりました)[。！]?\z/u', $line)
         ) {
             return null;
         }
@@ -296,7 +296,11 @@ final class BriefContextBuilder
             $explicit = $label[1] !== '' ? $label[1] : $label[2];
             return $projects === [] && substr_count($body, '案件') === 1 ? $explicit : null;
         }
-        if (str_contains($body, '案件') || preg_match('/^(?:【|[A-Za-z][\w-]*\s*(?:では|は|が|[：:]))/u', $body)) {
+        // A colon introduces an explicit label in any script. A clock such as 明日15:00 has no label.
+        $withoutClocks = preg_replace('/[0-9０-９]{1,2}[：:][0-9０-９]{2}(?![\p{N}年月日])/u', '', $body);
+        if (str_contains($body, '案件') || preg_match('/^(?:【|[^、。，,！？!?;；:：]+[：:])/u', $withoutClocks)
+            || preg_match('/^(?:[A-Za-z][\w-]*|[\p{Katakana}ー]+)\s*(?:では|は|が)/u', $body)
+        ) {
             return null;
         }
         $context = $note['sole_project'] ?? null;

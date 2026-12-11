@@ -318,4 +318,41 @@ final class BriefContextBuilderTest extends TestCase
             self::assertSame([], $result['project_trends'], $selected);
         }
     }
+
+    public function testJapaneseProjectLabelsDetermineWhetherASoleRelationCanBeUsed(): void
+    {
+        $event = '9月18日に納品予定。';
+        foreach (['：', ':'] as $colon) {
+            $foreignLine = 'ベータ' . $colon . $event;
+            $qualifiedLabel = 'ベータ（移行）' . $colon . $event;
+            $knownLine = 'アルファ' . $colon . $event;
+            $clockLine = '明日15' . $colon . '00に納品予定。';
+            $brief = $this->trendBrief([$foreignLine, 'ベータ' . $colon, $event, $knownLine, $qualifiedLabel, $clockLine], ['アルファ']);
+            $result = $this->applyTrendSelections($brief, [
+                ['source_id' => 'note', 'evidence' => $foreignLine],
+                ['source_id' => 'note', 'evidence' => $event],
+                ['source_id' => 'note', 'evidence' => $knownLine],
+                ['source_id' => 'note', 'evidence' => $qualifiedLabel],
+                ['source_id' => 'note', 'evidence' => $clockLine],
+            ]);
+            self::assertSame([$knownLine, $clockLine], array_column($result['project_trends'], 'text'));
+            self::assertSame(['アルファ', 'アルファ'], array_column($result['project_trends'], 'project'));
+        }
+    }
+
+    public function testARecordedDecisionCanDescribeAFutureAction(): void
+    {
+        $planned = '案件Aは9月18日にリリースすることにした。';
+        $decided = '案件Aは9月19日に移行することを決定しました。';
+        $finished = '案件Aは9月11日にレビューを実施しました。';
+        $brief = $this->trendBrief([$planned, $decided, $finished]);
+        $brief['meetings']['note']['date'] = '2026-09-11';
+        $result = $this->applyTrendSelections($brief, [
+            ['source_id' => 'note', 'evidence' => $planned],
+            ['source_id' => 'note', 'evidence' => $decided],
+            ['source_id' => 'note', 'evidence' => $finished],
+        ]);
+        self::assertSame([$planned, $decided], array_column($result['project_trends'], 'text'));
+        self::assertSame(['2026-09-18', '2026-09-19'], array_column($result['project_trends'], 'start_date'));
+    }
 }

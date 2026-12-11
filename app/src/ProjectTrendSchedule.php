@@ -1,0 +1,202 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App;
+
+use DateTimeImmutable;
+
+final class ProjectTrendSchedule
+{
+    private const YEAR = '(?:[0-9]+年|一昨年|昨年|去年|今年|来年|再来年)';
+    private const MONTH = '(?:[0-9]+月|先月|今月|来月|再来月)';
+    private const MONTH_PART = '(?:[0-9]+日|第[0-9]+週|末日?)';
+    private const WEEK = '(?:先週|今週|来週|再来週)';
+    private const WEEKDAYS = ['月' => 0, '火' => 1, '水' => 2, '木' => 3, '金' => 4, '土' => 5, '日' => 6];
+    private const RANGE_SEPARATOR = '(?:[〜～~－–—-]|から)';
+
+    /** @return array{start_date:string,end_date:string,timing:string}|null */
+    public static function fromEvidence(string $evidence, DateTimeImmutable $source): ?array
+    {
+        $source = $source->setTime(0, 0);
+        $evidence = strtr($evidence, [
+            '０' => '0', '１' => '1', '２' => '2', '３' => '3', '４' => '4', '５' => '5',
+            '６' => '6', '７' => '7', '８' => '8', '９' => '9', '：' => ':', '／' => '/',
+        ]);
+        // These references need context beyond one date or describe a recurring schedule.
+        if (preg_match('/前年|翌年|同年|前月|翌月|同月|前日|翌日|同日|毎[年月週日]/u', $evidence)) {
+            return null;
+        }
+        // Read the longest expression first. In particular, a year is part of the date, even if invalid.
+        $pattern = '#(?<![0-9])(?:' . self::YEAR . '?' . self::MONTH . self::MONTH_PART . '?'
+            . '|' . self::YEAR . '(?:末)?|月末|一昨日|昨日|今日|本日|明後日|明日'
+            . '|' . self::WEEK . '(?:の?[月火水木金土日]曜(?:日)?)?'
+            . '|[0-9]{4}[-/][0-9]+[-/][0-9]+|[0-9]+/[0-9]+|[0-9]+日(?!間))#u';
+        $count = preg_match_all($pattern, $evidence, $matches, PREG_OFFSET_CAPTURE);
+        if ($count !== 1 && $count !== 2) {
+            return null;
+        }
+        [[$firstToken, $firstOffset]] = $matches[0];
+        $prefix = substr($evidence, 0, $firstOffset);
+        if (preg_match('#(?:[0-9][./-]|年|[〜～~－–—]|未定から)\s*$#u', $prefix)) {
+            return null;
+        }
+        $first = self::period($firstToken, $source);
+        if ($first === null) {
+            return null;
+        }
+        [$start, $end] = $first;
+        [$lastToken, $lastOffset] = $matches[0][$count - 1];
+        $tail = substr($evidence, $lastOffset + strlen($lastToken));
+        if (preg_match('#^\s*(?:' . self::RANGE_SEPARATOR . '|[/年月週曜]|度|の?(?:翌|末|初|上旬|中旬|下旬|第)|以降|以前|以後|より前|より後)#u', $tail)
+            || (preg_match('#^[0-9]#', $tail) && !preg_match('#^[0-9]{1,2}[:時]#u', $tail))) {
+            return null;
+        }
+        if ($count === 2) {
+            $between = substr($evidence, $firstOffset + strlen($firstToken), $lastOffset - $firstOffset - strlen($firstToken));
+            if (!preg_match('#^\s*' . self::RANGE_SEPARATOR . '\s*$#uD', $between)) {
+                return null;
+            }
+            $second = self::period($lastToken, $source, $start);
+            if ($second === null || $second[0] < $start || $second[1] < $end) {
+                return null;
+            }
+            $end = $second[1];
+        }
+        $format = $start->format('Y') === $end->format('Y') && $start->format('Y') === $source->format('Y') ? 'n/j' : 'Y/n/j';
+        $timing = $start->format($format);
+        if ($start != $end) {
+            $timing .= '〜' . $end->format($format);
+        } else {
+            $timing .= self::clockSuffix($tail);
+        }
+        return ['start_date' => $start->format('Y-m-d'), 'end_date' => $end->format('Y-m-d'), 'timing' => $timing];
+    }
+
+    /** @return array{DateTimeImmutable,DateTimeImmutable}|null */
+    private static function period(string $token, DateTimeImmutable $source, ?DateTimeImmutable $rangeStart = null): ?array
+    {
+        $days = ['一昨日' => -2, '昨日' => -1, '今日' => 0, '本日' => 0, '明日' => 1, '明後日' => 2];
+        if (isset($days[$token])) {
+            $day = $source->modify($days[$token] . ' days');
+            return [$day, $day];
+        }
+        if (preg_match('#^(' . self::WEEK . ')(?:の?([月火水木金土日])曜日?)?$#uD', $token, $m)) {
+            $week = ['先週' => -1, '今週' => 0, '来週' => 1, '再来週' => 2][$m[1]];
+            $monday = $source->modify('monday this week')->modify("$week weeks");
+            if (isset($m[2])) {
+                $day = $monday->modify(self::WEEKDAYS[$m[2]] . ' days');
+                return [$day, $day];
+            }
+            return [$monday, $monday->modify('+6 days')];
+        }
+        if (preg_match('#^([0-9]{1,2})/([0-9]{1,2})$#D', $token, $m)) {
+            $month = (int) $m[1];
+            return self::day(self::inferredYear($month, $rangeStart ?? $source), $month, (int) $m[2], $source);
+        }
+        if (preg_match('#^([0-9]{4})([-/])([0-9]{1,2})\2([0-9]{1,2})$#D', $token, $m)) {
+            return self::day((int) $m[1], (int) $m[3], (int) $m[4], $source);
+        }
+        if (preg_match('#^([0-9]{1,2})日$#uD', $token, $m) && $rangeStart !== null) {
+            return self::day((int) $rangeStart->format('Y'), (int) $rangeStart->format('n'), (int) $m[1], $source);
+        }
+        return self::japaneseMonthPeriod($token, $source, $rangeStart);
+    }
+
+    /** @return array{DateTimeImmutable,DateTimeImmutable}|null */
+    private static function japaneseMonthPeriod(string $token, DateTimeImmutable $source, ?DateTimeImmutable $rangeStart): ?array
+    {
+        if ($token === '月末') {
+            $token = '今月末';
+        }
+        $pattern = '#^(?<year>' . self::YEAR . ')?(?<month>' . self::MONTH . ')?(?<part>' . self::MONTH_PART . ')?$#uD';
+        if (!preg_match($pattern, $token, $m, PREG_UNMATCHED_AS_NULL)) {
+            return null;
+        }
+        $years = ['一昨年' => -2, '昨年' => -1, '去年' => -1, '今年' => 0, '来年' => 1, '再来年' => 2];
+        $year = (int) $source->format('Y');
+        if (isset($years[$m['year'] ?? ''])) {
+            $year += $years[$m['year']];
+        } elseif ($m['year'] !== null) {
+            if (!preg_match('#^[0-9]{4}年$#uD', $m['year']) || (int) $m['year'] < 1) {
+                return null;
+            }
+            $year = (int) $m['year'];
+        }
+        if ($m['month'] === null) {
+            if ($m['year'] === null || !in_array($m['part'], [null, '末'], true)) {
+                return null;
+            }
+            $last = $source->setDate($year, 12, 31);
+            return [$m['part'] === '末' ? $last : $source->setDate($year, 1, 1), $last];
+        }
+        $months = ['先月' => -1, '今月' => 0, '来月' => 1, '再来月' => 2];
+        if (isset($months[$m['month']])) {
+            if ($m['year'] !== null) {
+                return null;
+            }
+            $first = $source->modify('first day of this month')->modify($months[$m['month']] . ' months');
+        } else {
+            $month = (int) $m['month'];
+            if (!preg_match('#^[0-9]{1,2}月$#uD', $m['month']) || !checkdate($month, 1, $year)) {
+                return null;
+            }
+            if ($m['year'] === null) {
+                $year = self::inferredYear($month, $rangeStart ?? $source);
+            }
+            $first = $source->setDate($year, $month, 1);
+        }
+        $last = $first->modify('last day of this month');
+        $part = $m['part'];
+        if ($part === null || $part === '末' || $part === '末日') {
+            return [$part === null ? $first : $last, $last];
+        }
+        if (str_starts_with($part, '第')) {
+            if (!preg_match('#^第([1-5])週$#uD', $part, $week)) {
+                return null;
+            }
+            $weekStart = $first->modify('+' . (((int) $week[1] - 1) * 7) . ' days');
+            return $weekStart > $last ? null : [$weekStart, min($last, $weekStart->modify('+6 days'))];
+        }
+        return preg_match('#^[0-9]{1,2}日$#uD', $part)
+            ? self::day((int) $first->format('Y'), (int) $first->format('n'), (int) $part, $source) : null;
+    }
+
+    private static function inferredYear(int $month, DateTimeImmutable $anchor): int
+    {
+        return (int) $anchor->format('Y') + ((int) $anchor->format('n') >= 10 && $month <= 3 ? 1 : 0);
+    }
+
+    /** @return array{DateTimeImmutable,DateTimeImmutable}|null */
+    private static function day(int $year, int $month, int $day, DateTimeImmutable $source): ?array
+    {
+        if (!checkdate($month, $day, $year)) {
+            return null;
+        }
+        $date = $source->setDate($year, $month, $day);
+        return [$date, $date];
+    }
+
+    private static function clockSuffix(string $tail): string
+    {
+        // Only display a clock attached to this day; durations and clock intervals stay in the quoted text.
+        $pattern = '#^\s*(?:の|に)?\s*(午前|午後)?\s*([0-9]{1,2})(?::([0-9]{2})|時(?:([0-9]{1,2})分|(半))?)'
+            . '(?![0-9:間分半])#u';
+        if (!preg_match($pattern, $tail, $m, PREG_UNMATCHED_AS_NULL)) {
+            return '';
+        }
+        $afterTime = substr($tail, strlen($m[0]));
+        if (preg_match('#^\s*' . self::RANGE_SEPARATOR . '|[0-9](?::[0-9]{2}|時(?!間))#u', $afterTime)) {
+            return '';
+        }
+        $hour = (int) $m[2];
+        $minute = $m[5] !== null ? 30 : (int) ($m[3] ?? $m[4] ?? 0);
+        if ($minute > 59 || $hour > 23 || ($m[1] !== null && $hour > 12)) {
+            return '';
+        }
+        if ($m[1] !== null) {
+            $hour = $hour % 12 + ($m[1] === '午後' ? 12 : 0);
+        }
+        return sprintf(' %d:%02d', $hour, $minute);
+    }
+}

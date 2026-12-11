@@ -1074,9 +1074,10 @@ final class DailyReportCommandTest extends TestCase
                     'Created' => ['type' => 'created_time', 'created_time' => '2026-04-15T00:00:00Z'],
                 ],
             ]]]);
-            $notion->blockChildren['meeting'] = [['type' => 'paragraph', 'paragraph' => ['rich_text' => [['plain_text' => '案件Aは4月16日にリリース予定。']]]]];
+            $sourceLine = '案件Aは4月16日にリリース予定（承認待ち）。';
+            $notion->blockChildren['meeting'] = [['type' => 'paragraph', 'paragraph' => ['rich_text' => [['plain_text' => $sourceLine]]]]];
             $openai = $failAi ? new FailingOpenAIClient() : new StubOpenAIClient('retired highlight', [[
-                'project' => '案件A', 'timing' => '4/16', 'text' => 'リリース予定。', 'start_date' => '2026-04-16', 'end_date' => '2026-04-16', 'source_id' => 'meeting', 'evidence' => '案件Aは4月16日にリリース予定。',
+                'source_id' => 'meeting', 'evidence' => $sourceLine,
             ]]);
             $slack = new StubSlackNotifier();
             $mail = new StubMailNotifier();
@@ -1093,7 +1094,7 @@ final class DailyReportCommandTest extends TestCase
                     self::assertStringContainsString('要約を取得できませんでした。', $report);
                 } else {
                     self::assertStringContainsString('案件A', $report);
-                    self::assertStringContainsString('4/16｜リリース予定。', $report);
+                    self::assertStringContainsString('4/16｜' . $sourceLine, $report);
                     self::assertStringContainsString('https://notion.example/meeting', $report);
                 }
             }
@@ -1109,7 +1110,7 @@ final class DailyReportCommandTest extends TestCase
             self::assertSame('Notion Daily Report 2026-04-16', $mail->sentSubject);
             self::assertCount($notionEnabled ? 1 : 0, $notion->createdPages);
             if ($notionEnabled) {
-                self::assertStringContainsString('リリース予定。', $notion->createdPages[0]['markdown']);
+                self::assertStringContainsString('4/16｜' . $sourceLine, $notion->createdPages[0]['markdown']);
             }
         }
     }

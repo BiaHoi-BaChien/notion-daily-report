@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Tests;
 
+use App\Exception\ResourceBudgetExceededException;
+use App\MeetingRunBudget;
 use App\NotionClient;
 use App\Exception\NotionApiException;
 use GuzzleHttp\Client;
@@ -64,6 +66,44 @@ final class NotionClientTest extends TestCase
         $this->expectException(NotionApiException::class);
         $this->expectExceptionMessage('Invalid or repeated page content cursor');
         $client->retrieveBlockChildren('root');
+    }
+
+    public function testSharesRequestBudgetAcrossSeparateBlockTraversals(): void
+    {
+        $history = [];
+        $stack = HandlerStack::create(new MockHandler([
+            new Response(200, [], '{"results":[],"has_more":false}'),
+            new Response(200, [], '{"results":[],"has_more":false}'),
+        ]));
+        $stack->push(Middleware::history($history));
+        $client = new NotionClient('test-token', '2026-03-11', 20, new Client(['handler' => $stack]));
+        $budget = new MeetingRunBudget(maxRequests: 2);
+
+        iterator_to_array($client->retrieveBlockChildren('first', $budget));
+        iterator_to_array($client->retrieveBlockChildren('second', $budget));
+        try {
+            iterator_to_array($client->retrieveBlockChildren('third', $budget));
+            self::fail('The shared request budget should reject a third traversal.');
+        } catch (ResourceBudgetExceededException $exception) {
+            self::assertSame('request', $exception->resource());
+        }
+        self::assertCount(2, $history);
+    }
+
+    public function testBudgetedTraversalStopsBeforeFetchingTheNextChildOrPageWhenConsumerStops(): void
+    {
+        $history = [];
+        $firstPage = ['results' => [['id' => 'toggle', 'type' => 'toggle', 'has_children' => true]],
+            'has_more' => true, 'next_cursor' => 'more'];
+        $stack = HandlerStack::create(new MockHandler([new Response(200, [], json_encode($firstPage))]));
+        $stack->push(Middleware::history($history));
+        $client = new NotionClient('test-token', '2026-03-11', 20, new Client(['handler' => $stack]));
+
+        foreach ($client->retrieveBlockChildren('root', new MeetingRunBudget()) as $block) {
+            self::assertSame('toggle', $block['id']);
+            break;
+        }
+        self::assertCount(1, $history);
     }
 
     public function testUsesConfiguredCaBundleForDefaultHttpClient(): void

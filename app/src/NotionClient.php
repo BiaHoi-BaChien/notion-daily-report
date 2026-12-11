@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App;
 
 use App\Exception\NotionApiException;
+use App\Exception\ResourceBudgetExceededException;
 use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
 use GuzzleHttp\Exception\GuzzleException;
@@ -23,7 +24,7 @@ final class NotionClient implements NotionClientInterface
     public function __construct(
         private readonly string $apiKey,
         private readonly string $notionVersion,
-        int $timeout,
+        private readonly int $timeout,
         ?ClientInterface $client = null,
         ?string $caBundlePath = null
     ) {
@@ -43,7 +44,8 @@ final class NotionClient implements NotionClientInterface
         array $filterPropertyIds = [],
         array $filter = [],
         array $sorts = [],
-        ?int $maxResults = null
+        ?int $maxResults = null,
+        ?MeetingRunBudget $budget = null
     ): array {
         $this->assertConfigured($dataSourceId);
 
@@ -90,11 +92,11 @@ final class NotionClient implements NotionClientInterface
 
             while (true) {
                 try {
-                    $response = $this->requestQuery($queryId, $payload, $filterPropertyIds);
+                    $response = $this->requestQuery($queryId, $payload, $filterPropertyIds, $budget);
                     break;
                 } catch (RequestException $exception) {
                     if (!$triedDatabaseLookup && $nextCursor === null && $this->isObjectNotFound($exception)) {
-                        $queryId = $this->resolveSingleDataSourceIdFromDatabase($dataSourceId);
+                        $queryId = $this->resolveSingleDataSourceIdFromDatabase($dataSourceId, $budget);
                         $triedDatabaseLookup = true;
                         continue;
                     }
@@ -152,16 +154,17 @@ final class NotionClient implements NotionClientInterface
         return $results;
     }
 
-    public function retrievePage(string $pageId): array
+    public function retrievePage(string $pageId, ?MeetingRunBudget $budget = null): array
     {
         $this->assertConfigured($pageId);
         $pageId = trim($pageId);
 
         try {
-            $response = $this->client->request(
+            $response = $this->requestRead(
                 'GET',
                 sprintf('/v1/pages/%s', rawurlencode($pageId)),
-                ['headers' => $this->requestHeaders()]
+                ['headers' => $this->requestHeaders()],
+                $budget
             );
         } catch (RequestException $exception) {
             throw $this->createRequestException('retrieve page', $pageId, $exception);
@@ -169,25 +172,33 @@ final class NotionClient implements NotionClientInterface
             throw new NotionApiException('Notion API request failed: ' . $exception->getMessage(), 0, $exception);
         }
 
-        return $this->decodeResponse($response);
+        $page = $this->decodeResponse($response);
+        $budget?->assertActive();
+        return $page;
     }
 
-    /** @return array<int, array<string, mixed>> */
-    public function retrieveBlockChildren(string $blockId): array
+    public function retrieveBlockChildren(string $blockId, ?MeetingRunBudget $budget = null): iterable
     {
         $this->assertConfigured($blockId);
         $visited = [];
         $requests = 0;
-        return $this->readBlockChildren($blockId, $visited, $requests);
+        $blocks = $this->readBlockChildren($blockId, $visited, $requests, $budget, 1);
+        return $budget === null ? iterator_to_array($blocks, false) : $blocks;
     }
 
-    private function readBlockChildren(string $blockId, array &$visited, int &$requests): array
+    private function readBlockChildren(
+        string $blockId,
+        array &$visited,
+        int &$requests,
+        ?MeetingRunBudget $budget,
+        int $depth
+    ): \Generator
     {
+        $budget?->assertNestingDepth($depth);
         if (isset($visited[$blockId])) {
             throw new NotionApiException('Repeated block while reading page content.');
         }
         $visited[$blockId] = true;
-        $blocks = [];
         $cursor = null;
         $cursors = [];
         do {
@@ -199,11 +210,13 @@ final class NotionClient implements NotionClientInterface
                 $query['start_cursor'] = $cursor;
             }
             try {
-                $response = $this->client->request('GET', sprintf('/v1/blocks/%s/children', rawurlencode($blockId)), [
+                $options = [
                     'headers' => $this->requestHeaders(),
                     'query' => $query,
-                ]);
+                ];
+                $response = $this->requestRead('GET', sprintf('/v1/blocks/%s/children', rawurlencode($blockId)), $options, $budget);
                 $page = $this->decodeResponse($response);
+                $budget?->assertActive();
             } catch (RequestException $exception) {
                 throw $this->createRequestException('read block children', $blockId, $exception);
             } catch (GuzzleException $exception) {
@@ -216,12 +229,13 @@ final class NotionClient implements NotionClientInterface
                 if (!is_array($block) || !is_string($block['id'] ?? null)) {
                     throw new NotionApiException('Invalid page content block.');
                 }
+                $budget?->consumeBlock($depth);
                 if (in_array($block['type'] ?? '', ['child_page', 'child_database', 'link_to_page'], true)) {
                     continue;
                 }
-                $blocks[] = $block;
+                yield $block;
                 if (($block['has_children'] ?? false) === true) {
-                    array_push($blocks, ...$this->readBlockChildren($block['id'], $visited, $requests));
+                    yield from $this->readBlockChildren($block['id'], $visited, $requests, $budget, $depth + 1);
                 }
             }
             $cursor = ($page['has_more'] ?? false) ? ($page['next_cursor'] ?? '') : null;
@@ -232,7 +246,6 @@ final class NotionClient implements NotionClientInterface
                 $cursors[$cursor] = true;
             }
         } while ($cursor !== null);
-        return $blocks;
     }
 
     /**
@@ -295,7 +308,12 @@ final class NotionClient implements NotionClientInterface
      * @param array<int, string> $filterPropertyIds
      * @return array<string, mixed>
      */
-    private function requestQuery(string $dataSourceId, array $payload, array $filterPropertyIds): array
+    private function requestQuery(
+        string $dataSourceId,
+        array $payload,
+        array $filterPropertyIds,
+        ?MeetingRunBudget $budget
+    ): array
     {
         $query = [];
         foreach ($filterPropertyIds as $propertyId) {
@@ -313,20 +331,24 @@ final class NotionClient implements NotionClientInterface
             $options['query'] = implode('&', $query);
         }
 
-        return $this->decodeResponse($this->client->request(
+        $response = $this->decodeResponse($this->requestRead(
             'POST',
             sprintf('/v1/data_sources/%s/query', rawurlencode($dataSourceId)),
-            $options
+            $options,
+            $budget
         ));
+        $budget?->assertActive();
+        return $response;
     }
 
-    private function resolveSingleDataSourceIdFromDatabase(string $databaseId): string
+    private function resolveSingleDataSourceIdFromDatabase(string $databaseId, ?MeetingRunBudget $budget): string
     {
         try {
-            $response = $this->client->request(
+            $response = $this->requestRead(
                 'GET',
                 sprintf('/v1/databases/%s', rawurlencode($databaseId)),
-                ['headers' => $this->requestHeaders()]
+                ['headers' => $this->requestHeaders()],
+                $budget
             );
         } catch (RequestException $exception) {
             throw $this->createRequestException('retrieve database while resolving NOTION_DATA_SOURCE_ID', $databaseId, $exception);
@@ -335,6 +357,7 @@ final class NotionClient implements NotionClientInterface
         }
 
         $database = $this->decodeResponse($response);
+        $budget?->assertActive();
         $dataSources = [];
         foreach (($database['data_sources'] ?? []) as $dataSource) {
             if (is_array($dataSource) && isset($dataSource['id']) && is_string($dataSource['id']) && trim($dataSource['id']) !== '') {
@@ -407,6 +430,26 @@ final class NotionClient implements NotionClientInterface
 
         if (trim($this->notionVersion) === '') {
             throw new NotionApiException('NOTION_VERSION is required.');
+        }
+    }
+
+    private function requestRead(string $method, string $path, array $options, ?MeetingRunBudget $budget): ResponseInterface
+    {
+        if ($budget !== null) {
+            $budget->consumeRequest();
+            $remaining = $budget->requestTimeoutSeconds();
+            $options['timeout'] = $this->timeout > 0 ? min((float) $this->timeout, $remaining) : $remaining;
+            $options['allow_redirects'] = false;
+            $options['sink'] = MeetingResponseBuffer::sink($budget);
+        }
+        try {
+            return $this->client->request($method, $path, $options);
+        } catch (GuzzleException $exception) {
+            // Guzzle's stream handler wraps exceptions thrown by the response sink.
+            if ($exception->getPrevious() instanceof ResourceBudgetExceededException) {
+                throw $exception->getPrevious();
+            }
+            throw $exception;
         }
     }
 

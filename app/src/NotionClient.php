@@ -177,6 +177,23 @@ final class NotionClient implements NotionClientInterface
         return $page;
     }
 
+    public function retrievePageMarkdown(string $pageId, MeetingRunBudget $budget): array
+    {
+        $this->assertConfigured($pageId);
+        try {
+            $response = $this->requestRead('GET', '/v1/pages/' . rawurlencode(trim($pageId)) . '/markdown', [
+                'headers' => $this->requestHeaders(),
+                'query' => ['markdown_version' => 'v2', 'include_transcript' => 'false'],
+            ], $budget);
+        } catch (GuzzleException $exception) {
+            throw new NotionApiException('Notion Markdown request failed.', 0, $exception);
+        }
+
+        $page = $this->decodeResponse($response);
+        $budget->assertActive();
+        return $page;
+    }
+
     public function retrieveBlockChildren(string $blockId, ?MeetingRunBudget $budget = null): iterable
     {
         $this->assertConfigured($blockId);
@@ -436,8 +453,14 @@ final class NotionClient implements NotionClientInterface
     private function requestRead(string $method, string $path, array $options, ?MeetingRunBudget $budget): ResponseInterface
     {
         if ($budget !== null) {
-            $budget->consumeRequest();
             $remaining = $budget->requestTimeoutSeconds();
+            $budget->consumeRequest(match (true) {
+                str_ends_with($path, '/query') => 'list',
+                str_ends_with($path, '/markdown') => 'markdown',
+                str_ends_with($path, '/children') => 'blocks',
+                str_starts_with($path, '/v1/databases/') => 'database',
+                default => 'project',
+            });
             $options['timeout'] = $this->timeout > 0 ? min((float) $this->timeout, $remaining) : $remaining;
             $options['allow_redirects'] = false;
             $options['sink'] = MeetingResponseBuffer::sink($budget);
@@ -449,6 +472,7 @@ final class NotionClient implements NotionClientInterface
             if ($exception->getPrevious() instanceof ResourceBudgetExceededException) {
                 throw $exception->getPrevious();
             }
+            $budget?->assertActive();
             throw $exception;
         }
     }

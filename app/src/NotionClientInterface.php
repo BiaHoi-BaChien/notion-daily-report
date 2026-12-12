@@ -28,6 +28,9 @@ interface NotionClientInterface
      */
     public function retrievePage(string $pageId, ?MeetingRunBudget $budget = null): array;
 
+    /** @return array<string, mixed> Notion page_markdown response, including completeness flags. */
+    public function retrievePageMarkdown(string $pageId, MeetingRunBudget $budget): array;
+
     /**
      * @param MeetingRunBudget|null $budget Shared request, block, nesting, and elapsed-time accounting.
      * @return iterable<int, array<string, mixed>> Flattened blocks, iterated on demand when a budget is supplied.

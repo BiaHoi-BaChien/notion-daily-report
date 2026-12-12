@@ -156,7 +156,11 @@ final class NotionReportTest extends TestCase
                 $previous = isset($filter['and'][0]['date']['before']);
                 return [$this->healthPage($id === 'weight' ? ($previous ? 74.6 : 73.4) : ($previous ? 0 : 4029), $previous ? '2026-10-27T07:00:00+07:00' : '2026-10-28T07:00:00+07:00')];
             });
-            $notion->method('retrieveBlockChildren')->with('meeting')->willReturn([['type' => 'paragraph', 'paragraph' => ['rich_text' => [['plain_text' => '案件Aは10月29日にリリース予定。']]]]]);
+            $notion->expects(self::never())->method('retrieveBlockChildren');
+            $notion->expects(self::once())->method('retrievePageMarkdown')->with('meeting')->willReturn([
+                'markdown' => '- 案件Aは10月29日に[リリース](https://example.com/link)予定。',
+                'truncated' => false, 'unknown_block_ids' => [],
+            ]);
             $notion->expects(self::once())->method('createPage')->willReturnCallback(function (string $id, array $properties, array $blocks, ?string $markdown) use ($failCreate): array {
                 self::assertSame('report-destination', $id);
                 self::assertSame('Notion Daily Report 2026-10-29（確認用）', $properties['Name']['title'][0]['text']['content']);

@@ -23,13 +23,14 @@ final class MeetingRunBudget
 
     private readonly Closure $clock;
     private readonly float $startedAt;
-    private int $requests = 0;
+    private array $requests = ['list' => 0, 'markdown' => 0, 'blocks' => 0, 'project' => 0, 'database' => 0];
     private int $responseBytes = 0;
     private int $meetings = 0;
     private int $blocks = 0;
     private int $retainedBytes = 0;
     private int $estimatedTokens = 0;
     private int $skippedMeetings = 0;
+    private int $failedMeetings = 0;
 
     public function __construct(
         private readonly int $maxRequests = self::MAX_REQUESTS,
@@ -68,13 +69,24 @@ final class MeetingRunBudget
         return new self();
     }
 
-    public function consumeRequest(): void
+    public function consumeRequest(string $kind = 'other'): void
     {
         $this->assertActive();
-        if ($this->requests >= $this->maxRequests) {
+        if (array_sum($this->requests) >= $this->maxRequests) {
             $this->exceeded('request');
         }
-        $this->requests++;
+        $this->requests[$kind] = ($this->requests[$kind] ?? 0) + 1;
+    }
+
+    public function statistics(): array
+    {
+        return [
+            'request_count' => array_sum($this->requests),
+            'requests' => $this->requests,
+            'response_bytes' => $this->responseBytes,
+            'skipped_meetings' => $this->skippedMeetings,
+            'failed_meetings' => $this->failedMeetings,
+        ];
     }
 
     public function consumeMeeting(): void
@@ -137,9 +149,19 @@ final class MeetingRunBudget
         $this->estimatedTokens += $tokens;
     }
 
-    public function recordSkippedMeeting(): void
+    public function recordSkippedMeeting(int $count = 1): void
     {
-        $this->skippedMeetings++;
+        $this->skippedMeetings += $count;
+    }
+
+    public function recordFailedMeeting(): void
+    {
+        $this->failedMeetings++;
+    }
+
+    public function failedMeetings(): int
+    {
+        return $this->failedMeetings;
     }
 
     public function skippedMeetings(): int

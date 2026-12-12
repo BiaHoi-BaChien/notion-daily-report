@@ -195,6 +195,12 @@ final class ReportBuilder
             $trendRows[] = $this->notionBullet($this->notionText(isset($brief['project_trends_error'])
                 ? '案件動向：' . $brief['project_trends_error'] : '今日以降の予定は見つかりませんでした。'));
         }
+        if (!empty($brief['project_trends_partial'])) {
+            $notice = $brief['project_trends_partial'] === 'budget'
+                ? '処理上限のため、取得できた議事録のみを対象にしました。'
+                : '一部の議事録を取得できなかったため、取得できた分のみを対象にしました。';
+            $trendRows[] = $this->notionParagraph($this->notionText($notice), 'gray');
+        }
         $this->appendNotionSection($blocks, '案件動向', $trendRows);
 
         $upcomingRows = [];

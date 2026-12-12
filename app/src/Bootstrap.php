@@ -18,8 +18,11 @@ final class Bootstrap
             $timezone = new \DateTimeZone((string) $config['timezone']);
             date_default_timezone_set($timezone->getName());
 
-            $logger = new Logger(self::resolvePath($projectRoot, (string) $config['log_path']), $timezone);
+            $logPath = self::resolvePath($projectRoot, (string) $config['log_path']);
+            $logger = new Logger($logPath, $timezone);
             $notion = $config['notion'];
+            $scope = hash('sha256', $notion['api_key'] . ':' . $config['meeting_notes']['data_source_id']);
+            $config['meeting_notes']['project_cache_path'] = dirname($logPath) . '/meeting-projects-' . $scope . '.json';
             $slack = $config['slack'] ?? [];
             $openai = $config['openai'] ?? [];
             $mail = $config['mail'] ?? [];

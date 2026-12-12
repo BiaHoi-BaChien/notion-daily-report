@@ -44,6 +44,7 @@ final class DailyReportCommand
      */
     public function run(array $argv): int
     {
+        $this->pageTitleCache = [];
         $this->previewNotion = in_array('--preview-notion', $argv, true);
         $startedAt = new DateTimeImmutable('now', $this->timezone);
         $startedAtFloat = microtime(true);
@@ -120,7 +121,9 @@ final class DailyReportCommand
             }
 
             $classified = $this->reportBuilder->classifyAndSort($items, $today);
-            $contextBuilder = new BriefContextBuilder($this->notionClient, $this->propertyExtractor, $this->timezone, $this->logger);
+            $contextBuilder = new BriefContextBuilder(
+                $this->notionClient, $this->propertyExtractor, $this->timezone, $this->logger, $this->pageTitleCache
+            );
             $classified = $this->loadHealthComparisons($classified, $today, $runId);
             $brief = $this->buildReportBrief($contextBuilder, $today, $runId);
             $brief['source_status'] = $sourceStatus + ['各案件のタスク' => false];

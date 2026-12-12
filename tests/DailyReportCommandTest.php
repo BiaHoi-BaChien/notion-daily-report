@@ -1115,7 +1115,7 @@ final class DailyReportCommandTest extends TestCase
         }
     }
 
-    public function testAggregateMeetingLimitSkipsOpenAIAndDeliversTheSchedule(): void
+    public function testAggregateMeetingLimitUsesOnlyCompleteMeetingsAndDeliversTheSchedule(): void
     {
         $tz = new DateTimeZone('Asia/Ho_Chi_Minh');
         $config = $this->config();
@@ -1127,8 +1127,7 @@ final class DailyReportCommandTest extends TestCase
         }
         $notion = new StubNotionClient(['source-id' => [$this->page('Today task', '2026-04-16', null)], 'meetings' => $meetings]);
         foreach ($meetings as $page) {
-            $notion->blockChildren[$page['id']] = [['type' => 'paragraph',
-                'paragraph' => ['rich_text' => [['plain_text' => str_repeat('議事録', 1400)]]]]];
+            $notion->meetingMarkdown[$page['id']] = str_repeat('議事録', 1400);
         }
         $openai = new StubOpenAIClient('');
         $slack = new StubSlackNotifier();
@@ -1141,7 +1140,9 @@ final class DailyReportCommandTest extends TestCase
         } finally {
             unlink($logPath);
         }
-        self::assertSame(0, $openai->trendCalls);
+        self::assertSame(1, $openai->trendCalls);
+        $sent = json_decode($openai->receivedProjectTrends, true, 512, JSON_THROW_ON_ERROR);
+        self::assertCount(7, $sent['meeting_notes']);
         self::assertStringContainsString('処理上限', $slack->sentText);
         self::assertStringContainsString('Today task', $slack->sentText);
     }
@@ -2126,6 +2127,15 @@ final class StubNotionClient implements NotionClientInterface
     public function retrievePage(string $pageId, ?\App\MeetingRunBudget $budget = null): array
     {
         return $this->relatedPages[$pageId] ?? [];
+    }
+
+    public array $meetingMarkdown = [];
+
+    public function retrievePageMarkdown(string $pageId, \App\MeetingRunBudget $budget): array
+    {
+        return isset($this->meetingMarkdown[$pageId])
+            ? ['markdown' => $this->meetingMarkdown[$pageId], 'truncated' => false, 'unknown_block_ids' => []]
+            : ['truncated' => true];
     }
 
     public array $blockChildren = [];

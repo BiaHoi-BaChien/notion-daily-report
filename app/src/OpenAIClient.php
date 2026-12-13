@@ -55,6 +55,7 @@ final class OpenAIClient implements OpenAIClientInterface
             '各項目はsource_idとevidenceだけを返してください。source_idは議事録のID、evidenceは予定を記載した本文の1行全体（180文字以内）です。',
             '行を省略・要約・結合せず、条件や未確定などの表現も含めてそのまま引用してください。案件や予定期間が複数あり、どれに当たるか曖昧な行は選ばないでください。',
             '本文、直前の案件見出し、または議事録の関連案件から案件を特定できる予定を選んでください。相対日付はその議事録のdateを基準に判断してください。',
+            '関連案件が1件なら「Decisions」「決定事項」などの共通見出し直後の予定も候補にしてください。同じ予定が複数の行にある場合は、1文で予定がわかる行を優先してください。',
         ]);
         $properties = ['source_id' => ['type' => 'string'], 'evidence' => ['type' => 'string']];
         $format = [

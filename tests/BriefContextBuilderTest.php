@@ -361,6 +361,33 @@ final class BriefContextBuilderTest extends TestCase
         self::assertSame([], $this->applyTrendSelections($ambiguous, [['source_id' => 'note', 'evidence' => $line]])['project_trends']);
     }
 
+    public function testMeetingSectionsAllowOnlyAnUnambiguousProjectForAnUnlabelledEvent(): void
+    {
+        $line = '9月18日に納品予定。';
+        $selection = [['source_id' => 'note', 'evidence' => $line]];
+        foreach (['# 決定事項', '### ACTION ITEMS', '## アクション項目', '## Summary', '【決定事項】', '次のステップ：'] as $heading) {
+            $result = $this->applyTrendSelections($this->trendBrief([$heading, $line]), $selection);
+            self::assertSame(['案件A'], array_column($result['project_trends'], 'project'), $heading);
+        }
+
+        foreach ([[], ['案件A', '案件B'], ['案件A', 'Decisions']] as $projects) {
+            $brief = $this->trendBrief(['## Decisions', $line], $projects);
+            self::assertSame([], $this->applyTrendSelections($brief, $selection)['project_trends']);
+        }
+    }
+
+    public function testNestedMeetingSectionsRespectTheirParentProjectAndIgnoreEarlierSiblings(): void
+    {
+        $line = '9月18日に納品予定。';
+        $selection = [['source_id' => 'note', 'evidence' => $line]];
+        $conflict = $this->trendBrief(['## 案件B', '補足', '### Decisions', $line]);
+        self::assertSame([], $this->applyTrendSelections($conflict, $selection)['project_trends']);
+
+        $sameProject = $this->trendBrief(['## 案件A', '### 別の話題', '### 決定事項', $line]);
+        $result = $this->applyTrendSelections($sameProject, $selection);
+        self::assertSame(['案件A'], array_column($result['project_trends'], 'project'));
+    }
+
     public function testProjectTrendsSkipConflictingLabelsAndDuplicateLines(): void
     {
         $event = '9月18日に納品予定。';
@@ -369,6 +396,9 @@ final class BriefContextBuilderTest extends TestCase
         foreach ([
             [[$anotherProject], ['案件A'], $anotherProject],
             [[$foreignLabel], ['案件A'], $foreignLabel],
+            [['## Decisions', $foreignLabel], ['案件A'], $foreignLabel],
+            [['## 別プロジェクト', $event], ['案件A'], $event],
+            [['## Decisions（別プロジェクト）', $event], ['案件A'], $event],
             [['案件B', $event], ['案件A'], $event],
             [['案件A', $event, '案件B', $event], ['案件A', '案件B'], $event],
             [['[x] ' . $event], ['案件A'], '[x] ' . $event],

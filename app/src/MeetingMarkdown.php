@@ -35,7 +35,8 @@ final class MeetingMarkdown
             return "\n" . $prefix . preg_replace('/\R/u', "\n" . $prefix, trim($m[2])) . "\n";
         }, $text);
         $text = preg_replace('~</?(?:p|quote|toggle|li|ul|ol|columns?|callout|meeting-notes(?:-section-(?:notes|summary))?)\b[^>]*>~i', "\n", $text);
-        $text = preg_replace('~<h([1-4])\b[^>]*>~i', "\n# ", $text);
+        $text = preg_replace_callback('~<h([1-4])\b[^>]*>~i', static fn (array $m): string =>
+            "\n" . str_repeat('#', (int) $m[1]) . ' ', $text);
         $text = preg_replace('~</h[1-4]>~i', "\n", $text);
         $text = preg_replace('~</?(?:b|i|u|span|mention)\b[^>]*>~i', '', $text);
         if ($text === null || preg_match('~</?[a-z][^>]*>~i', $text)) {

@@ -14,6 +14,11 @@ use Throwable;
 
 final class BriefContextBuilder
 {
+    private const MEETING_SECTION_TITLES = [
+        'meeting notes', 'decisions', 'action items', 'summary', 'open questions', 'next steps',
+        '議事録', '決定事項', 'アクション項目', 'アクションアイテム', '要約', '概要', '未解決事項', '次のステップ', '今後の予定',
+    ];
+
     private ProjectNameCache $projectNames;
     private array $unresolvedProjects = [];
     private int $cacheHits = 0;
@@ -232,7 +237,7 @@ final class BriefContextBuilder
         }
     }
 
-    private function meetingContent(string $id, bool $markCompletedLines, MeetingRunBudget $budget): string
+    private function meetingContent(string $id, bool $forProjectTrends, MeetingRunBudget $budget): string
     {
         $lines = [];
         $contentBytes = 0;
@@ -251,7 +256,10 @@ final class BriefContextBuilder
             ));
             if ($text !== '') {
                 $prefix = $type === 'to_do' ? (($content['checked'] ?? false) ? '[x] ' : '[ ] ') : '';
-                if ($markCompletedLines && $prefix === '[x] ') {
+                if ($forProjectTrends && preg_match('/^heading_([1-3])$/', $type, $heading)) {
+                    $prefix = str_repeat('#', (int) $heading[1]) . ' ';
+                }
+                if ($forProjectTrends && $prefix === '[x] ') {
                     $text = preg_replace('/\R/u', "\n[x] ", $text);
                 }
                 $line = $prefix . $text;
@@ -395,7 +403,7 @@ final class BriefContextBuilder
             return null;
         }
 
-        $project = $this->trendProject($line, $lines[$positions[0] - 1] ?? '', $note);
+        $project = $this->trendProject($lines, $positions[0], $note);
         if ($project === null) {
             return null;
         }
@@ -410,9 +418,9 @@ final class BriefContextBuilder
         return ['project' => $project, 'text' => $line, 'source' => $note] + $schedule;
     }
 
-    private function trendProject(string $line, string $previous, array $note): ?string
+    private function trendProject(array $lines, int $position, array $note): ?string
     {
-        $body = preg_replace('/^(?:\[\s*\]|[-*・])\s*/u', '', $line);
+        $body = preg_replace('/^(?:\[\s*\]|[-*・])\s*/u', '', $lines[$position]);
         $projects = $note['projects'] ?? [];
         $mentioned = array_values(array_filter($projects, static fn (string $name): bool => str_contains($body, $name)));
         if (count($mentioned) > 1) {
@@ -439,6 +447,13 @@ final class BriefContextBuilder
             return null;
         }
         $context = $note['sole_project'] ?? null;
+        $previous = $lines[$position - 1] ?? '';
+        if (self::isMeetingSectionHeading($previous)) {
+            if ($context === null) {
+                return null;
+            }
+            $previous = self::parentProjectHeading($lines, $position - 1);
+        }
         foreach ($projects as $name) {
             if (in_array($previous, [$name, '【' . $name . '】', $name . '：', $name . ':'], true)
                 || preg_match('/^#{1,6}\s+' . preg_quote($name, '/') . '$/u', $previous)
@@ -450,6 +465,30 @@ final class BriefContextBuilder
             return null;
         }
         return $mentioned === [] || $mentioned[0] === $context ? $context : null;
+    }
+
+    private static function isMeetingSectionHeading(string $heading): bool
+    {
+        // Match the entire title so a project qualifier still prevents implicit attribution.
+        $title = preg_replace('/^#{1,6}\h+|\h*[：:]$/u', '', $heading);
+        $title = preg_replace('/^【(.+)】$/u', '$1', $title);
+        return in_array(strtolower($title), self::MEETING_SECTION_TITLES, true);
+    }
+
+    private static function parentProjectHeading(array $lines, int $section): string
+    {
+        // Only enclosing headings apply. A previous sibling belongs to a different section.
+        $level = strspn($lines[$section], '#') ?: 7;
+        for ($i = $section - 1; $i >= 0 && $level > 1; --$i) {
+            if (!preg_match('/^(#{1,6})\h+/u', $lines[$i], $match) || strlen($match[1]) >= $level) {
+                continue;
+            }
+            if (!self::isMeetingSectionHeading($lines[$i])) {
+                return $lines[$i];
+            }
+            $level = strlen($match[1]);
+        }
+        return '';
     }
 
     private function sourceDate(array $note): array

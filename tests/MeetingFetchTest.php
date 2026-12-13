@@ -114,6 +114,55 @@ final class MeetingFetchTest extends TestCase
         self::assertFalse($this->history[1]['options']['allow_redirects']);
     }
 
+    public function testDecisionAfterMeetingHeadingAppearsInTheReportWithItsMeetingRelativeDate(): void
+    {
+        $this->today = new DateTimeImmutable('2026-12-13', $this->tz);
+        $line = '来週の月曜にスプリントプランニングを行う。';
+        [$brief, , $builder] = $this->fetch([
+            $this->listing(['a']),
+            $this->markdown("## アクション項目\n\n- [ ] 準備する。\n\n## Decisions\n\n- $line"),
+        ], ['a' => '案件A']);
+
+        $brief = $builder->applyProjectTrends(json_encode(['project_trends' => [
+            ['source_id' => 'note-0', 'evidence' => $line],
+        ]], JSON_THROW_ON_ERROR), $brief, $this->today, 'test');
+
+        self::assertCount(1, $brief['project_trends']);
+        $trend = $brief['project_trends'][0];
+        self::assertSame('案件A', $trend['project']);
+        self::assertSame('2026-12-14', $trend['start_date']);
+        self::assertSame($brief['meetings']['note-0'], $trend['source']);
+        $renderer = new ReportBuilder($this->tz);
+        $report = $renderer->renderNotionMarkdown($renderer->renderNotionBlocks(null, [], $this->today, $brief));
+        self::assertStringContainsString('12/14｜' . $line, $report);
+        self::assertStringNotContainsString('今日以降の予定は見つかりませんでした。', $report);
+    }
+
+    public function testMarkdownAndBlockFallbackPreserveTheSameProjectHeadingLevels(): void
+    {
+        $line = '12月14日にリリース予定。';
+        [$brief, , $builder] = $this->fetch([
+            $this->listing(['a', 'a']),
+            $this->markdown("<h2>別プロジェクト</h2><h3>Decisions</h3><p>$line</p>"),
+            ['truncated' => true],
+            ['results' => [
+                ['id' => 'project', 'type' => 'heading_2', 'heading_2' => ['rich_text' => [['plain_text' => '別プロジェクト']]]],
+                ['id' => 'section', 'type' => 'heading_3', 'heading_3' => ['rich_text' => [['plain_text' => 'Decisions']]]],
+                ['id' => 'event', 'type' => 'paragraph', 'paragraph' => ['rich_text' => [['plain_text' => $line]]]],
+            ]],
+        ], ['a' => '案件A']);
+
+        foreach (['note-0', 'note-1'] as $id) {
+            self::assertSame("## 別プロジェクト\n### Decisions\n$line", $brief['meetings'][$id]['content']);
+        }
+        $result = $builder->applyProjectTrends(json_encode(['project_trends' => [
+            ['source_id' => 'note-0', 'evidence' => $line],
+            ['source_id' => 'note-1', 'evidence' => $line],
+        ]], JSON_THROW_ON_ERROR), $brief, $this->today, 'test');
+        self::assertSame([], $result['project_trends']);
+        self::assertArrayNotHasKey('project_trends_error', $result);
+    }
+
     public function testNewScheduleTitleOverridesCacheAndExpiredOrDamagedEntriesAreIgnored(): void
     {
         file_put_contents($this->cache, json_encode([

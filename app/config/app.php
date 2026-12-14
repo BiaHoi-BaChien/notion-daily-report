@@ -201,7 +201,7 @@ return [
     'sources' => $sources,
     'meeting_notes' => [
         'name' => '議事録',
-        'role' => '今日の案件の決定事項とフォロー事項',
+        'role' => '案件動向',
         'data_source_id' => trim((string) $env('NOTION_MEETING_DATA_SOURCE_ID', '')),
         'title_property' => trim((string) $env('NOTION_MEETING_TITLE_PROPERTY', 'Name')),
         'date_property' => trim((string) $env('NOTION_MEETING_CREATED_PROPERTY', 'Created')),

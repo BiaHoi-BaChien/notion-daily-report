@@ -33,9 +33,16 @@ interface NotionClientInterface
 
     /**
      * @param MeetingRunBudget|null $budget Shared request, block, nesting, and elapsed-time accounting.
+     * @param (callable(array<string, mixed>): (BlockTraversal|bool))|null $descendInto Called after yielding each parent.
+     *        True reads the children and false skips them.
+     *        FinishAfterChildren reads that subtree and stops traversal at every ancestor.
      * @return iterable<int, array<string, mixed>> Flattened blocks, iterated on demand when a budget is supplied.
      */
-    public function retrieveBlockChildren(string $blockId, ?MeetingRunBudget $budget = null): iterable;
+    public function retrieveBlockChildren(
+        string $blockId,
+        ?MeetingRunBudget $budget = null,
+        ?callable $descendInto = null
+    ): iterable;
 
     /**
      * @param array<string, mixed> $properties

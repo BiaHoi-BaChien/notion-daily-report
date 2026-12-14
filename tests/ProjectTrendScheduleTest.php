@@ -11,6 +11,68 @@ use PHPUnit\Framework\TestCase;
 
 final class ProjectTrendScheduleTest extends TestCase
 {
+    public function testDueCellResolvesMatchingAnnotationsAndRetainsTimingConditions(): void
+    {
+        $source = new DateTimeImmutable('2026-12-14T16:00:00+07:00');
+        foreach ([
+            '明日（2026/12/15）まで' => '12/15まで',
+            '明日（12/15 15:00）まで' => '12/15 15:00まで',
+            '明日（12/15（火））まで' => '12/15（火）まで',
+            '12/15（明日）まで' => '12/15まで',
+            '12/15（明日）15:00まで' => '12/15 15:00まで',
+            '明日（2026-12-15）まで' => '12/15まで',
+            '明日（2026-12-15（火） 15:00）まで（仮）' => '12/15（火） 15:00まで（仮）',
+            '明日 午後3時（１２／１５ １５：００）まで' => '12/15 午後3時まで',
+            '明日（12/15 9:00〜11:00）予定' => '12/15 9:00〜11:00予定',
+            '明日 9:00〜11:00（12/15 09:00〜11:00）' => '12/15 9:00〜11:00',
+            '本日中（12月14日）' => '12/14中',
+            '来週（12/21〜12/27）' => '12/21〜12/27',
+            '12/16(水)〜12/18(金)' => '12/16(水)〜12/18(金)',
+            '2026-12-16 09:00〜2026-12-16 11:00' => '12/16 09:00〜12/16 11:00',
+            '2026-12-16 09:00〜2026-12-18 11:00まで' => '12/16 09:00〜12/18 11:00まで',
+            '明日（12/16）' => null,
+            '明日（2026-12-16 15:00）まで' => null,
+            '明日（12/15（月））まで' => null,
+            '12/15（明後日）まで' => null,
+            '明日 15:00（12/15 16:00）まで' => null,
+            '明日（12/15 15:00）午前11時まで' => null,
+            '明日（12/15 15:60）まで' => null,
+            '来週（12/21〜12/25）' => null,
+            '12/15と12/18' => null,
+        ] as $cell => $expected) {
+            self::assertSame($expected, ProjectTrendSchedule::fromDueCell($cell, $source)['timing'] ?? null, $cell);
+        }
+    }
+
+    public function testDueCellValidatesClockRangesWithinEachDay(): void
+    {
+        $source = new DateTimeImmutable('2026-12-14');
+        foreach ([
+            '12/15 09:00〜11:00' => '12/15 09:00〜11:00',
+            '12/15 23:30〜12/16 01:00' => '12/15 23:30〜12/16 01:00',
+            '明日15時〜明後日11時' => '12/15 15時〜12/16 11時',
+            '明日15:00〜明後日11:00' => '12/15 15:00〜12/16 11:00',
+            '明日 午後3時半〜午後4時' => '12/15 午後3時半〜午後4時',
+            '明日 2時間の予定' => '12/15 2時間の予定',
+            '12/15 15:00〜12/15 11:00' => null,
+            '12/15 15:00〜11:00' => null,
+            '12/15 15:01〜15:00' => null,
+            '12/15 午後3時半〜午後3時' => null,
+            '明日15時〜明日11時' => null,
+            '12/15 25:00' => null,
+            '12/15 12:60' => null,
+            '12/15 15:0' => null,
+            '12/15 25:00〜12/16 11:00' => null,
+            '12/15 15:00〜12/16 11:90' => null,
+            '12/15 15:00〜24:00' => null,
+            '12/15 午後13時' => null,
+            '12/15 15時60分' => null,
+            '12/15 11:00または15:00' => null,
+        ] as $cell => $expected) {
+            self::assertSame($expected, ProjectTrendSchedule::fromDueCell($cell, $source)['timing'] ?? null, $cell);
+        }
+    }
+
     #[DataProvider('supportedExpressions')]
     public function testUsesOnlyTheScheduleInThePassage(string $text, string $start, string $end, string $timing): void
     {

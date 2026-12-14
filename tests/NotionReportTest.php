@@ -145,7 +145,7 @@ final class NotionReportTest extends TestCase
             $openai->expects(self::once())->method('summarizeProjectTrends')->willReturnCallback(function (string $input): string {
                 self::assertStringNotContainsString('73.4', $input);
                 self::assertStringNotContainsString('4029', $input);
-                return json_encode(['project_trends' => [['source_id' => 'meeting', 'evidence' => '案件Aは10月29日にリリース予定。']]]);
+                return json_encode(['project_trends' => [['source_id' => 'meeting', 'row_id' => 1]]]);
             });
             $queries = [];
             $notion->method('queryDataSource')->willReturnCallback(function (string $id, array $properties, array $filter) use (&$queries): array {
@@ -156,11 +156,10 @@ final class NotionReportTest extends TestCase
                 $previous = isset($filter['and'][0]['date']['before']);
                 return [$this->healthPage($id === 'weight' ? ($previous ? 74.6 : 73.4) : ($previous ? 0 : 4029), $previous ? '2026-10-27T07:00:00+07:00' : '2026-10-28T07:00:00+07:00')];
             });
-            $notion->expects(self::never())->method('retrieveBlockChildren');
-            $notion->expects(self::once())->method('retrievePageMarkdown')->with('meeting')->willReturn([
-                'markdown' => '- 案件Aは10月29日に[リリース](https://example.com/link)予定。',
-                'truncated' => false, 'unknown_block_ids' => [],
-            ]);
+            $notion->expects(self::never())->method('retrievePageMarkdown');
+            $notion->expects(self::once())->method('retrieveBlockChildren')->with('meeting')->willReturn(
+                MeetingTableFixture::blocks([['10月29日', '案件A', 'リリース予定。', '田中']])
+            );
             $notion->expects(self::once())->method('createPage')->willReturnCallback(function (string $id, array $properties, array $blocks, ?string $markdown) use ($failCreate): array {
                 self::assertSame('report-destination', $id);
                 self::assertSame('Notion Daily Report 2026-10-29（確認用）', $properties['Name']['title'][0]['text']['content']);
@@ -168,7 +167,8 @@ final class NotionReportTest extends TestCase
                 $json = json_encode($blocks, JSON_UNESCAPED_UNICODE);
                 self::assertStringContainsString('↘（前回比 −1.2kg）', $json);
                 self::assertStringContainsString('↗（前日比 ＋4,029歩）', $json);
-                self::assertStringContainsString('10/29｜案件Aは10月29日にリリース予定。', $markdown);
+                self::assertStringContainsString('案件A', $markdown);
+                self::assertStringContainsString('10/29｜リリース予定。', $markdown);
                 self::assertStringContainsString('https:\/\/www.notion.so\/meeting', $json);
                 self::assertStringNotContainsString('今日の要点', $json);
                 self::assertSame(4, substr_count($markdown, '<callout icon="">'));

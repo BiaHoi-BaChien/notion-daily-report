@@ -58,6 +58,47 @@ final class NotionClientTest extends TestCase
         }
     }
 
+    public function testTraversalDecidesAfterYieldAndSkipsUnrelatedChildrenAcrossPagesAndLevels(): void
+    {
+        $history = [];
+        $pages = [
+            ['results' => [
+                ['id' => 'other', 'type' => 'table', 'has_children' => true],
+                ['id' => 'group', 'type' => 'toggle', 'has_children' => true, 'parent' => ['page_id' => 'root']],
+            ]],
+            ['results' => [
+                ['id' => 'ignored', 'type' => 'table', 'has_children' => true],
+                ['id' => 'heading', 'type' => 'heading_2'],
+            ], 'has_more' => true, 'next_cursor' => 'more'],
+            ['results' => [['id' => 'tasks', 'type' => 'table', 'has_children' => true]]],
+            ['results' => [['id' => 'row', 'type' => 'table_row']]],
+        ];
+        $stack = HandlerStack::create(new MockHandler(array_map(
+            static fn (array $page): Response => new Response(200, [], json_encode($page)), $pages
+        )));
+        $stack->push(Middleware::history($history));
+        $client = new NotionClient('test-token', '2026-03-11', 20, new Client(['handler' => $stack]));
+        $seen = [];
+        $checked = [];
+        $descend = static function (array $block) use (&$seen, &$checked): bool {
+            self::assertSame($block, $seen[$block['id']]);
+            $checked[] = $block['id'];
+            return $block['type'] === 'toggle' || isset($seen['heading']);
+        };
+        foreach ($client->retrieveBlockChildren('root', new MeetingRunBudget(maxRequests: 4), $descend) as $block) {
+            $seen[$block['id']] = $block;
+        }
+
+        self::assertSame(['other', 'group', 'ignored', 'tasks'], $checked);
+        self::assertSame(['page_id' => 'root'], $seen['group']['parent']);
+        self::assertSame('group', $seen['tasks']['parent']['block_id']);
+        self::assertSame('tasks', $seen['row']['parent']['block_id']);
+        self::assertSame([
+            '/v1/blocks/root/children', '/v1/blocks/group/children',
+            '/v1/blocks/group/children', '/v1/blocks/tasks/children',
+        ], array_map(static fn (array $entry): string => $entry['request']->getUri()->getPath(), $history));
+    }
+
     public function testRejectsRepeatedBlockPaginationCursor(): void
     {
         $response = ['results' => [], 'has_more' => true, 'next_cursor' => 'repeated'];

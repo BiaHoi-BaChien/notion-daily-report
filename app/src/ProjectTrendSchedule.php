@@ -16,10 +16,14 @@ final class ProjectTrendSchedule
     private const RANGE_SEPARATOR = '(?:[〜～~－–—-]|から)';
     private const WEEKDAY_LABEL = '[（(]([月火水木金土日])(?:曜(?:日)?)?[）)]';
     private const DATE = '(?<![0-9])(?:' . self::YEAR . '?' . self::MONTH . self::MONTH_PART . '?'
-        . '|' . self::YEAR . '(?:末)?|月末|一昨日|昨日|今日|本日|明後日|明日'
+        . '|' . self::YEAR . '(?:末|内)?|本?年内|月末|一昨日|昨日|今日|本日|明後日|明日'
         . '|' . self::WEEK . '(?:の?[月火水木金土日]曜(?:日)?)?'
         . '|[0-9]{4}[-/][0-9]+[-/][0-9]+|[0-9]+/[0-9]+|[0-9]+日(?!間))';
     private const CLOCK = '(?:(午前|午後)\s*)?([0-9]+)(?::([0-9:]*)|時(?!間)(?:([0-9]+)分|(半))?)';
+    private const CLOCK_SPAN = self::CLOCK . '(?:\s*' . self::RANGE_SEPARATOR . '\s*' . self::CLOCK . ')?';
+    private const ANNOTATION_CONTENT = '(?:[^（）()]++|[（(][^（）()]*[）)])*';
+    private const DUE_LABEL = '(?:期限・予定|期限|期日|日程|日時|予定日?|納期|締切|リリース予定日?)';
+    private const NO_RELEASE = 'リリース[はがもを]?(?:(?:なし|無し)(?:です|でした|(?!で))|ない|無い|しない|しません|しなかった|行わない|行いません|不可(?!欠))';
 
     /** @return array{start_date:string,end_date:string,timing:string}|null */
     public static function fromEvidence(string $evidence, DateTimeImmutable $source): ?array
@@ -27,12 +31,68 @@ final class ProjectTrendSchedule
         return self::parse(self::normalize($evidence), $source, false);
     }
 
+    private static function hasDeferral(string $text): bool
+    {
+        // 「見送らず実施」 and 「リリースなしで設定変更」 describe work going ahead.
+        return preg_match('#見送(?!ら(?:ず|ない|なかった|ぬ)|りません)|' . self::NO_RELEASE . '#u', $text) === 1
+            || self::rulesOutYearTarget($text);
+    }
+
+    /** Only a separate, dated notice like 「12/10便は見送り」 can refer to a previous release. */
+    public static function onlyPastDeferrals(string $task, DateTimeImmutable $source, string $before): bool
+    {
+        if (!self::hasDeferral($task)) {
+            return true;
+        }
+        $notice = '#(?:^|[。．.!！、,，;；（(])\h*(' . self::DATE . ')\h*'
+            . '(' . self::WEEKDAY_LABEL . ')?\h*(?:の?(?:週次便|便|分|回))?\h*'
+            . '(?:(?:の?リリース)?[はもを]\h*見送(?:り(?:ました)?|った)|[はもの]?\h*' . self::NO_RELEASE . ')'
+            . '\h*(?=$|[。．.!！、,，;；）)])#uD';
+        $remaining = preg_replace_callback($notice, static function (array $match) use ($source, $before): string {
+            $period = self::period($match[1], $source);
+            return $period !== null && $period[1]->format('Y-m-d') < $before
+                && self::matchesWeekday($match[2] ?? '', $period[0]) ? '' : $match[0];
+        }, self::normalize($task));
+        if (self::hasDeferral($remaining)) {
+            return false;
+        }
+        // A reason, status or another past release does not establish a separate current task.
+        foreach (preg_split('/[。．.!！、,，;；]+/u', $remaining, -1, PREG_SPLIT_NO_EMPTY) as $clause) {
+            $clause = trim($clause);
+            if (preg_match('/^(?:理由|原因|経緯|背景|前回)/u', $clause)
+                || !preg_match('/(?<!未)(?:する|します|行う|行います|リリース|公開|反映|適用|配信|移行|実施|変更)(?:予定|方針)?[\h）)]*$/uD', $clause)
+            ) {
+                continue;
+            }
+            if (preg_match('#^(' . self::DATE . ')(?:' . self::WEEKDAY_LABEL . ')?(?:便)?[にはも]#u', $clause, $date)) {
+                $period = self::period($date[1], $source);
+                if ($period === null || $period[1]->format('Y-m-d') < $before) {
+                    continue;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
     /** @return array{start_date:string,end_date:string,timing:string}|null */
     public static function fromDueCell(string $due, DateTimeImmutable $source): ?array
     {
-        $due = self::normalize($due);
+        $due = trim(self::normalize($due));
+        if (self::hasDeferral($due)) {
+            return null;
+        }
+        // A date in an explanatory note cannot fill in an unspecified deadline.
+        $primary = trim(preg_replace('#[（(]' . self::ANNOTATION_CONTENT . '[）)]#u', ' ', $due));
+        if (self::isUnspecified($primary)) {
+            return null;
+        }
+        // A parenthesized deadline may stand alone, e.g. 「期限：（12/17）」 or 「（12/17）まで」.
+        if ($primary !== $due && !preg_match('#' . self::DATE . '#u', $primary) && !self::isParenthesizedDeadline($due)) {
+            return null;
+        }
         // Check both dates before removing an annotation. A weekday can be nested inside it.
-        $pattern = '#\s*[（(]\s*(' . self::DATE . '(?:[^（）()]++|[（(][^（）()]*[）)])*)[）)]#u';
+        $pattern = '#\s*[（(]\s*(' . self::DATE . self::ANNOTATION_CONTENT . ')[）)]#u';
         if (!preg_match($pattern, $due, $annotation, PREG_OFFSET_CAPTURE)) {
             return self::parse($due, $source, true);
         }
@@ -47,6 +107,13 @@ final class ProjectTrendSchedule
             return self::parse($due, $source, true);
         }
         if ($outer['start_date'] !== $inner['start_date'] || $outer['end_date'] !== $inner['end_date']) {
+            // In 「12/17（年内最終便）」 the year qualifies the date. Keep the label and validate the whole cell.
+            if (str_contains($inside, '年内') || (str_contains($outside, '年内') && self::isParenthesizedDeadline(trim($label)))) {
+                [$year, $specific] = str_contains($inside, '年内') ? [$inner, $outer] : [$outer, $inner];
+                if ($year['start_date'] <= $specific['start_date'] && $specific['end_date'] <= $year['end_date']) {
+                    return self::parse($due, $source, true, ignoreYearTarget: true);
+                }
+            }
             return null;
         }
         $outerTimes = self::dueTimes($outside);
@@ -55,8 +122,7 @@ final class ProjectTrendSchedule
             if ($outerTimes !== $innerTimes) {
                 return null;
             }
-            $clockSpan = self::CLOCK . '(?:\s*' . self::RANGE_SEPARATOR . '\s*' . self::CLOCK . ')?';
-            $inside = trim(preg_replace('#' . $clockSpan . '#u', '', $inside));
+            $inside = trim(preg_replace('#' . self::CLOCK_SPAN . '#u', '', $inside));
         }
         // Keep the more detailed label, including any time, weekday or deadline.
         $span = self::DATE . '(?:\s*' . self::RANGE_SEPARATOR . '\s*' . self::DATE . ')?';
@@ -65,6 +131,29 @@ final class ProjectTrendSchedule
         }
         $merged = preg_replace_callback('#' . $span . '#u', static fn () => $inside, $outside, 1);
         return self::parse($merged, $source, true);
+    }
+
+    private static function isUnspecified(string $primary): bool
+    {
+        // 「不明点の回答期限」 names the task. 「日程未定 → 12/17で確定」 records a subsequent decision.
+        $missing = '(?:記載なし|記載無し|未記載|未定(?!事項|項目)|不明(?!点|事項|箇所)|該当なし)';
+        return preg_match('#^\h*(?:' . self::DUE_LABEL . '\h*(?:は|の|:)?\h*)?' . $missing . '#u', $primary) === 1
+            && !preg_match('#' . self::DATE . '\h*[にで]?\h*(?:確定|決定)(?:した|しました)?(?:$|[。！、\h])#u', $primary);
+    }
+
+    private static function isParenthesizedDeadline(string $due): bool
+    {
+        $date = self::DATE . '(?:\h*' . self::WEEKDAY_LABEL . ')?';
+        $time = '(?:\h*' . self::CLOCK_SPAN . ')?';
+        return preg_match('#^(?:' . self::DUE_LABEL . '\h*:?\h*)?[（(]\h*' . $date
+            . '(?:\h*' . self::RANGE_SEPARATOR . '\h*' . $date . ')?' . $time . '\h*(?:まで)?[）)]'
+            . $time . '\h*(?:まで|予定)?$#uD', $due) === 1;
+    }
+
+    private static function rulesOutYearTarget(string $text): bool
+    {
+        return preg_match('/年内\h*(?:の|に|での|には|は)?(?:実施|対応|作業|移行|公開|リリース|納品|完了)?(?:の?予定)?[はがもを]?\h*'
+            . '(?:不可(?!欠)|対象外|できない|できません|しない|しません|行わない|見込めず|未定|不明|なし|無し)/u', $text) === 1;
     }
 
     private static function normalize(string $evidence): string
@@ -81,7 +170,7 @@ final class ProjectTrendSchedule
     }
 
     /** @return array{start_date:string,end_date:string,timing:string}|null */
-    private static function parse(string $evidence, DateTimeImmutable $source, bool $preserveDueText): ?array
+    private static function parse(string $evidence, DateTimeImmutable $source, bool $preserveDueText, bool $ignoreYearTarget = false): ?array
     {
         $source = $source->setTime(0, 0);
         // These references need context beyond one date or describe a recurring schedule.
@@ -89,11 +178,16 @@ final class ProjectTrendSchedule
             return null;
         }
         // Read the longest expression first. In particular, a year is part of the date, even if invalid.
-        $count = preg_match_all('#' . self::DATE . '#u', $evidence, $matches, PREG_OFFSET_CAPTURE);
+        preg_match_all('#' . self::DATE . '#u', $evidence, $matches, PREG_OFFSET_CAPTURE);
+        $dates = $matches[0];
+        if ($ignoreYearTarget) {
+            $dates = array_values(array_filter($dates, static fn (array $date): bool => !str_ends_with($date[0], '年内')));
+        }
+        $count = count($dates);
         if ($count !== 1 && $count !== 2) {
             return null;
         }
-        [[$firstToken, $firstOffset]] = $matches[0];
+        [[$firstToken, $firstOffset]] = $dates;
         $prefix = substr($evidence, 0, $firstOffset);
         if (preg_match('#(?:[0-9][./-]|年|[〜～~－–—]|未定から)\s*$#u', $prefix)) {
             return null;
@@ -103,9 +197,10 @@ final class ProjectTrendSchedule
             return null;
         }
         [$start, $end] = $first;
-        [$lastToken, $lastOffset] = $matches[0][$count - 1];
+        [$lastToken, $lastOffset] = $dates[$count - 1];
         $tail = substr($evidence, $lastOffset + strlen($lastToken));
-        if (preg_match('#^\s*(?:' . self::RANGE_SEPARATOR . '|[/年月週曜]|度|の?(?:翌|末|初|上旬|中旬|下旬|第)|以降|以前|以後|より前|より後)#u', $tail)
+        // 「週次便」 describes the release, while a trailing 「週」 leaves the date ambiguous.
+        if (preg_match('#^\s*(?:' . self::RANGE_SEPARATOR . '|[/年月曜]|週(?!次)|度|の?(?:翌|末|初|上旬|中旬|下旬|第)|以降|以前|以後|より前|より後)#u', $tail)
             || (preg_match('#^[0-9]#', $tail) && !preg_match('#^[0-9]{1,2}[:時]#u', $tail))) {
             return null;
         }
@@ -126,7 +221,10 @@ final class ProjectTrendSchedule
         }
         $format = $start->format('Y') === $end->format('Y') && $start->format('Y') === $source->format('Y') ? 'n/j' : 'Y/n/j';
         $timing = $start->format($format);
-        if ($start != $end || trim($rangeStartLabel) !== '') {
+        if ($preserveDueText && $count === 1 && str_ends_with($firstToken, '年内')) {
+            // Use the full year for expiry checks, but keep the target wording in the report.
+            $timing = $start->format('Y年内');
+        } elseif ($start != $end || trim($rangeStartLabel) !== '') {
             $timing = self::appendLabel($timing, $rangeStartLabel) . '〜' . $end->format($format);
         } elseif (!$preserveDueText) {
             $timing .= self::clockSuffix($tail);
@@ -180,6 +278,9 @@ final class ProjectTrendSchedule
     {
         if ($token === '月末') {
             $token = '今月末';
+        }
+        if (str_ends_with($token, '年内')) {
+            $token = in_array($token, ['年内', '本年内'], true) ? '今年' : substr($token, 0, -strlen('内'));
         }
         $pattern = '#^(?<year>' . self::YEAR . ')?(?<month>' . self::MONTH . ')?(?<part>' . self::MONTH_PART . ')?$#uD';
         if (!preg_match($pattern, $token, $m, PREG_UNMATCHED_AS_NULL)) {

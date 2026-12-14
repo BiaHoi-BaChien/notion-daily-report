@@ -422,4 +422,105 @@ final class BriefContextBuilderTest extends TestCase
         self::assertSame(['案件B', '案件C'], array_column($result['project_trends'], 'project'));
         self::assertSame(['9/10 22:30〜9/11 01:00', '9/11 00:00'], array_column($result['project_trends'], 'timing'));
     }
+
+    private function selectDecemberTasks(array $rows, string $reportDate = '2026-12-14'): array
+    {
+        $tz = $this->today()->getTimezone();
+        $page = $this->page('note', '2026年12月14日 共有会');
+        $page['properties']['Created']['created_time'] = '2026-12-14T00:00:00Z';
+        $notion = $this->createStub(NotionClientInterface::class);
+        $notion->method('queryDataSource')->willReturn([$page]);
+        $notion->method('retrieveBlockChildren')->willReturn(MeetingTableFixture::blocks($rows));
+        $builder = $this->builder($notion);
+        // Keep the same meeting snapshot when checking expiry, independently of the 14-day fetch window.
+        $brief = $builder->loadRecentMeetings($this->config(), new DateTimeImmutable('2026-12-14', $tz), 'test');
+        $selected = array_map(static fn (int $id): array => ['source_id' => 'note', 'row_id' => $id], range(1, count($rows)));
+        $result = $builder->applyProjectTrends(json_encode(['project_trends' => $selected], JSON_THROW_ON_ERROR),
+            $brief, new DateTimeImmutable($reportDate, $tz), 'test');
+        self::assertArrayNotHasKey('project_trends_error', $result);
+        return $result;
+    }
+
+    public function testUnspecifiedDeadlinesDoNotUseDatesFromExplanatoryNotes(): void
+    {
+        $brief = $this->selectDecemberTasks([
+            ['記載なし（12/14の復旧関連）', '案件A', '復旧結果を確認する。', '担当者'],
+            ['記載なし（12/18期限の3件）', '案件B', '対象を整理する。', '担当者'],
+            ['12/18', '案件C', '資料を提出する。', '担当者'],
+        ]);
+        self::assertSame(['案件C'], array_column($brief['project_trends'], 'project'));
+    }
+
+    public function testReleaseKeepsItsHistoricalDeferralButExcludesCurrentOrUnclearDeferrals(): void
+    {
+        $due = '12/17 週次便の予定';
+        $task = 'お届け先編集画面の修正をリリースする。12/10便は見送り。';
+        $brief = $this->selectDecemberTasks([
+            [$due, '案件A', $task, '担当者'],
+            [$due, '案件B', '修正をリリースする。12/17便は見送り。', '担当者'],
+            [$due, '案件C', '修正をリリースする。見送り。', '担当者'],
+            [$due, '案件D', '12/10便は見送り。12/17便も見送り。', '担当者'],
+            [$due, '案件E', '12/10便は見送り。今週のリリースなし。', '担当者'],
+        ]);
+        self::assertSame(['案件A'], array_column($brief['project_trends'], 'project'));
+        $renderer = new ReportBuilder($this->today()->getTimezone());
+        $date = new DateTimeImmutable('2026-12-14', $this->today()->getTimezone());
+        $report = $renderer->renderNotionMarkdown($renderer->renderNotionBlocks(null, [], $date, $brief));
+        self::assertStringContainsString($due . '｜' . $task, $report);
+    }
+
+    public function testPastDeferralRequiresASeparateCurrentTaskAndNoCurrentCancellation(): void
+    {
+        $brief = $this->selectDecemberTasks([
+            ['12/17', '案件A', '12/10便は見送り。12/17もリリースしない。', '担当者'],
+            ['12/17', '案件B', '12/10便は見送り。理由は承認待ち。', '担当者'],
+            ['12/17', '案件C', '12/10便は見送り。', '担当者'],
+            ['12/17', '案件D', '修正を公開する。12/14便は見送り。', '担当者'],
+            ['12/17', '案件E', '修正を公開する。前回の便は見送り。', '担当者'],
+        ]);
+        self::assertSame([], array_column($brief['project_trends'], 'text'));
+    }
+
+    public function testNoReleaseCanReferToAPastDateOrDescribeHowToPerformAnotherTask(): void
+    {
+        $release = '12/10はリリースなし。12/17に修正版を公開する。';
+        $configuration = 'リリースなしで設定変更を実施する。';
+        $brief = $this->selectDecemberTasks([
+            ['12/17', '案件A', $release, '担当者'],
+            ['12/17', '案件B', $configuration, '担当者'],
+            ['12/17', '案件C', '12/10はリリースなし。', '担当者'],
+            ['12/17', '案件D', '12/17はリリースなし。', '担当者'],
+            ['12/17', '案件E', '12/14はリリースなし。12/17に修正版を公開する。', '担当者'],
+        ]);
+        self::assertSame([$release, $configuration], array_column($brief['project_trends'], 'text'));
+    }
+
+    public function testNegatedDeferralsInEitherCellKeepOriginalTextAndDoNotOverrideRealDeferrals(): void
+    {
+        $task = '今回は見送らず、予定通りリリースする。';
+        $due = '12/17（見送らず実施）';
+        $brief = $this->selectDecemberTasks([
+            ['12/17', '案件A', $task, '担当者'],
+            [$due, '案件B', '修正版を公開する。', '担当者'],
+            ['12/17（見送り）', '案件C', $task, '担当者'],
+            ['12/17（リリースしない）', '案件D', 'リリースする。', '担当者'],
+            [$due, '案件E', '12/17便は見送り。', '担当者'],
+        ]);
+        self::assertSame(['案件A', '案件B'], array_column($brief['project_trends'], 'project'));
+        self::assertSame([$task, '修正版を公開する。'], array_column($brief['project_trends'], 'text'));
+        self::assertSame(['12/17', $due], array_column($brief['project_trends'], 'timing'));
+    }
+
+    public function testYearEndTargetKeepsItsQualificationAndExpiresAfterTheTargetYear(): void
+    {
+        $due = '2026年内が目標（遅れる場合は年明け）';
+        $rows = [[$due, '案件A', '移行を実施する。', '担当者']];
+        $brief = $this->selectDecemberTasks($rows);
+        self::assertSame([$due], array_column($brief['project_trends'], 'timing'));
+        self::assertSame('2026-12-31', $brief['project_trends'][0]['end_date']);
+        $renderer = new ReportBuilder($this->today()->getTimezone());
+        $date = new DateTimeImmutable('2026-12-14', $this->today()->getTimezone());
+        self::assertStringContainsString($due . '｜移行を実施する。', $renderer->renderSchedule([], $date, ReportBuilder::FORMAT_TEXT, $brief));
+        self::assertSame([], $this->selectDecemberTasks($rows, '2027-01-01')['project_trends']);
+    }
 }

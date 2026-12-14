@@ -1074,10 +1074,14 @@ final class DailyReportCommandTest extends TestCase
                     'Created' => ['type' => 'created_time', 'created_time' => '2026-04-15T00:00:00Z'],
                 ],
             ]]]);
-            $sourceLine = '案件Aは4月16日にリリース予定（承認待ち）。';
-            $notion->blockChildren['meeting'] = [['type' => 'paragraph', 'paragraph' => ['rich_text' => [['plain_text' => $sourceLine]]]]];
+            $task = 'リリース予定（承認待ち）。';
+            $notion->blockChildren['meeting'] = [
+                ['type' => 'paragraph', 'paragraph' => ['rich_text' => [['plain_text' => '表の前で案件Bは4月17日にレビュー予定。']]]],
+                ...MeetingTableFixture::blocks([['4月16日', '案件A', $task, '田中']]),
+                ['type' => 'paragraph', 'paragraph' => ['rich_text' => [['plain_text' => '表の後で案件Cは4月18日に移行予定。']]]],
+            ];
             $openai = $failAi ? new FailingOpenAIClient() : new StubOpenAIClient('retired highlight', [[
-                'source_id' => 'meeting', 'evidence' => $sourceLine,
+                'source_id' => 'meeting', 'row_id' => 1,
             ]]);
             $slack = new StubSlackNotifier();
             $mail = new StubMailNotifier();
@@ -1094,7 +1098,7 @@ final class DailyReportCommandTest extends TestCase
                     self::assertStringContainsString('要約を取得できませんでした。', $report);
                 } else {
                     self::assertStringContainsString('案件A', $report);
-                    self::assertStringContainsString('4/16｜' . $sourceLine, $report);
+                    self::assertStringContainsString('4/16｜' . $task, $report);
                     self::assertStringContainsString('https://notion.example/meeting', $report);
                 }
             }
@@ -1104,21 +1108,59 @@ final class DailyReportCommandTest extends TestCase
                 $input = json_decode($openai->receivedProjectTrends, true, 512, JSON_THROW_ON_ERROR);
                 self::assertSame('2026-04-16', $input['report_date']);
                 self::assertCount(1, $input['meeting_notes']);
+                self::assertSame('meeting', $input['meeting_notes'][0]['source_id']);
+                self::assertSame('2026-04-15', $input['meeting_notes'][0]['date']);
+                self::assertEquals([[
+                    'row_id' => 1, 'due' => '4月16日', 'project' => '案件A', 'task' => $task, 'assignee' => '田中',
+                ]], $input['meeting_notes'][0]['rows']);
+                self::assertStringNotContainsString('表の前', $openai->receivedProjectTrends);
+                self::assertStringNotContainsString('表の後', $openai->receivedProjectTrends);
                 self::assertStringNotContainsString('Today task', $openai->receivedProjectTrends);
                 self::assertStringNotContainsString('https://notion.example/meeting', $openai->receivedProjectTrends);
             }
             self::assertSame('Notion Daily Report 2026-04-16', $mail->sentSubject);
             self::assertCount($notionEnabled ? 1 : 0, $notion->createdPages);
             if ($notionEnabled) {
-                self::assertStringContainsString('4/16｜' . $sourceLine, $notion->createdPages[0]['markdown']);
+                self::assertStringContainsString('4/16｜' . $task, $notion->createdPages[0]['markdown']);
             }
         }
     }
 
-    public function testAggregateMeetingLimitUsesOnlyCompleteMeetingsAndDeliversTheSchedule(): void
+    public function testNoTaskScheduleTableSkipsOpenAIAndStillDeliversTheSchedule(): void
     {
         $tz = new DateTimeZone('Asia/Ho_Chi_Minh');
         $config = $this->config();
+        $config['meeting_notes'] = ['name' => '議事録', 'role' => '案件動向', 'data_source_id' => 'meetings',
+            'date_property' => '期限', 'title_property' => 'Name', 'project_property' => 'Project'];
+        $notion = new StubNotionClient([
+            'source-id' => [$this->page('Today task', '2026-04-16', '未着手')],
+            'meetings' => [$this->page('Meeting', '2026-04-15', null)],
+        ]);
+        $notion->blockChildren['meeting'] = [
+            ['type' => 'heading_2', 'heading_2' => ['rich_text' => [['plain_text' => 'Decisions']]]],
+            ['type' => 'paragraph', 'paragraph' => ['rich_text' => [['plain_text' => '案件Aは4月16日にリリース予定。']]]],
+        ];
+        $openai = $this->createMock(OpenAIClientInterface::class);
+        $openai->method('isConfigured')->willReturn(true);
+        $openai->expects(self::never())->method('summarize');
+        $openai->expects(self::never())->method('summarizeProjectTrends');
+        $slack = new StubSlackNotifier();
+        $mail = new StubMailNotifier();
+        $command = new DailyReportCommand($config, $notion, new PropertyExtractor($tz), new DateFilter($tz),
+            new ReportBuilder($tz), new Logger(sys_get_temp_dir() . '/no-task-table-test.log', $tz), $tz, false, $slack, $openai, $mail);
+        self::assertSame(0, $command->run(['daily_report.php', '--date=2026-04-16']));
+        foreach ([$slack->sentText, $mail->sentBody, $mail->sentPlainBody] as $report) {
+            self::assertStringContainsString('Today task', $report);
+            self::assertStringContainsString('今日以降の予定は見つかりませんでした。', $report);
+            self::assertStringNotContainsString('リリース予定', $report);
+        }
+    }
+
+    public function testAggregateMeetingLimitUsesOnlyCompleteTaskTablesAndWarnsAcrossChannels(): void
+    {
+        $tz = new DateTimeZone('Asia/Ho_Chi_Minh');
+        $config = $this->config();
+        $config['notion_report'] = ['enabled' => true, 'data_source_id' => 'report'];
         $config['meeting_notes'] = ['name' => '議事録', 'role' => '案件動向', 'data_source_id' => 'meetings',
             'date_property' => '期限', 'title_property' => 'Name', 'project_property' => 'Project'];
         $meetings = [];
@@ -1126,25 +1168,45 @@ final class DailyReportCommandTest extends TestCase
             $meetings[] = $this->page('Meeting ' . $index, '2026-04-16', null);
         }
         $notion = new StubNotionClient(['source-id' => [$this->page('Today task', '2026-04-16', null)], 'meetings' => $meetings]);
-        foreach ($meetings as $page) {
-            $notion->meetingMarkdown[$page['id']] = str_repeat('議事録', 1400);
+        $rows = [];
+        // Seven complete tables fit under the aggregate byte limit, but not the eighth.
+        foreach (range(1, 72) as $index) {
+            $rows[] = ['4月16日', '案件A', "項目{$index}の確認結果をまとめ、レビュー用の資料をチームに共有する。", '田中'];
         }
-        $openai = new StubOpenAIClient('');
+        foreach ($meetings as $page) {
+            $notion->blockChildren[$page['id']] = MeetingTableFixture::blocks($rows);
+        }
+        $openai = new StubOpenAIClient('', [['source_id' => 'meeting-1', 'row_id' => 72]]);
         $slack = new StubSlackNotifier();
+        $mail = new StubMailNotifier();
         $logPath = tempnam(sys_get_temp_dir(), 'meeting-budget-');
         self::assertIsString($logPath);
         try {
             $command = new DailyReportCommand($config, $notion, new PropertyExtractor($tz), new DateFilter($tz), new ReportBuilder($tz),
-                new Logger($logPath, $tz), $tz, false, $slack, $openai);
+                new Logger($logPath, $tz), $tz, false, $slack, $openai, $mail);
             self::assertSame(0, $command->run(['daily_report.php', '--date=2026-04-16']));
+            $log = (string) file_get_contents($logPath);
+            self::assertStringContainsString('project_trends_budget_exhausted', $log);
+            self::assertStringContainsString('project_trends_fetch_complete', $log);
+            self::assertStringContainsString('"retained":7', $log);
+            self::assertStringContainsString('"skipped_meetings":3', $log);
+            self::assertStringNotContainsString('project_trends_meeting_skipped', $log);
+            self::assertStringNotContainsString('レビュー用の資料', $log);
         } finally {
             unlink($logPath);
         }
         self::assertSame(1, $openai->trendCalls);
         $sent = json_decode($openai->receivedProjectTrends, true, 512, JSON_THROW_ON_ERROR);
-        self::assertCount(7, $sent['meeting_notes']);
-        self::assertStringContainsString('処理上限', $slack->sentText);
-        self::assertStringContainsString('Today task', $slack->sentText);
+        self::assertEqualsCanonicalizing(array_column(array_slice($meetings, 0, 7), 'id'), array_column($sent['meeting_notes'], 'source_id'));
+        foreach ($sent['meeting_notes'] as $note) {
+            self::assertCount(72, $note['rows']);
+        }
+        self::assertCount(1, $notion->createdPages);
+        foreach ([$slack->sentText, $mail->sentBody, $mail->sentPlainBody, $notion->createdPages[0]['markdown']] as $report) {
+            self::assertStringContainsString('4/16｜項目72の確認結果', $report);
+            self::assertStringContainsString('処理上限のため、取得できた議事録のみを対象にしました。', $report);
+            self::assertStringContainsString('Today task', $report);
+        }
     }
 
     public function testSwitchesDisableOpenAISlackAndMail(): void
@@ -2129,18 +2191,14 @@ final class StubNotionClient implements NotionClientInterface
         return $this->relatedPages[$pageId] ?? [];
     }
 
-    public array $meetingMarkdown = [];
-
     public function retrievePageMarkdown(string $pageId, \App\MeetingRunBudget $budget): array
     {
-        return isset($this->meetingMarkdown[$pageId])
-            ? ['markdown' => $this->meetingMarkdown[$pageId], 'truncated' => false, 'unknown_block_ids' => []]
-            : ['truncated' => true];
+        throw new RuntimeException('Project trends must not read the full meeting Markdown.');
     }
 
     public array $blockChildren = [];
 
-    public function retrieveBlockChildren(string $blockId, ?\App\MeetingRunBudget $budget = null): array
+    public function retrieveBlockChildren(string $blockId, ?\App\MeetingRunBudget $budget = null, ?callable $descendInto = null): array
     {
         return $this->blockChildren[$blockId] ?? [];
     }

@@ -14,25 +14,82 @@ final class ProjectTrendSchedule
     private const WEEK = '(?:先週|今週|来週|再来週)';
     private const WEEKDAYS = ['月' => 0, '火' => 1, '水' => 2, '木' => 3, '金' => 4, '土' => 5, '日' => 6];
     private const RANGE_SEPARATOR = '(?:[〜～~－–—-]|から)';
+    private const WEEKDAY_LABEL = '[（(]([月火水木金土日])(?:曜(?:日)?)?[）)]';
+    private const DATE = '(?<![0-9])(?:' . self::YEAR . '?' . self::MONTH . self::MONTH_PART . '?'
+        . '|' . self::YEAR . '(?:末)?|月末|一昨日|昨日|今日|本日|明後日|明日'
+        . '|' . self::WEEK . '(?:の?[月火水木金土日]曜(?:日)?)?'
+        . '|[0-9]{4}[-/][0-9]+[-/][0-9]+|[0-9]+/[0-9]+|[0-9]+日(?!間))';
+    private const CLOCK = '(?:(午前|午後)\s*)?([0-9]+)(?::([0-9:]*)|時(?!間)(?:([0-9]+)分|(半))?)';
 
     /** @return array{start_date:string,end_date:string,timing:string}|null */
     public static function fromEvidence(string $evidence, DateTimeImmutable $source): ?array
     {
-        $source = $source->setTime(0, 0);
-        $evidence = strtr($evidence, [
+        return self::parse(self::normalize($evidence), $source, false);
+    }
+
+    /** @return array{start_date:string,end_date:string,timing:string}|null */
+    public static function fromDueCell(string $due, DateTimeImmutable $source): ?array
+    {
+        $due = self::normalize($due);
+        // Check both dates before removing an annotation. A weekday can be nested inside it.
+        $pattern = '#\s*[（(]\s*(' . self::DATE . '(?:[^（）()]++|[（(][^（）()]*[）)])*)[）)]#u';
+        if (!preg_match($pattern, $due, $annotation, PREG_OFFSET_CAPTURE)) {
+            return self::parse($due, $source, true);
+        }
+        [$label, $offset] = $annotation[0];
+        $inside = trim($annotation[1][0]);
+        $before = substr($due, 0, $offset);
+        $after = substr($due, $offset + strlen($label));
+        $outside = self::appendLabel($before, $after);
+        $outer = self::parse($outside, $source, true);
+        $inner = self::parse($inside, $source, true);
+        if ($outer === null || $inner === null) {
+            return self::parse($due, $source, true);
+        }
+        if ($outer['start_date'] !== $inner['start_date'] || $outer['end_date'] !== $inner['end_date']) {
+            return null;
+        }
+        $outerTimes = self::dueTimes($outside);
+        $innerTimes = self::dueTimes($inside);
+        if ($outerTimes !== [] && $innerTimes !== []) {
+            if ($outerTimes !== $innerTimes) {
+                return null;
+            }
+            $clockSpan = self::CLOCK . '(?:\s*' . self::RANGE_SEPARATOR . '\s*' . self::CLOCK . ')?';
+            $inside = trim(preg_replace('#' . $clockSpan . '#u', '', $inside));
+        }
+        // Keep the more detailed label, including any time, weekday or deadline.
+        $span = self::DATE . '(?:\s*' . self::RANGE_SEPARATOR . '\s*' . self::DATE . ')?';
+        if (preg_match('#^' . $span . '$#uD', $inside)) {
+            return $outer;
+        }
+        $merged = preg_replace_callback('#' . $span . '#u', static fn () => $inside, $outside, 1);
+        return self::parse($merged, $source, true);
+    }
+
+    private static function normalize(string $evidence): string
+    {
+        return strtr($evidence, [
             '０' => '0', '１' => '1', '２' => '2', '３' => '3', '４' => '4', '５' => '5',
             '６' => '6', '７' => '7', '８' => '8', '９' => '9', '：' => ':', '／' => '/',
         ]);
+    }
+
+    private static function appendLabel(string $date, string $label): string
+    {
+        return $date . (preg_match('/^[0-9]/', $label) ? ' ' : '') . $label;
+    }
+
+    /** @return array{start_date:string,end_date:string,timing:string}|null */
+    private static function parse(string $evidence, DateTimeImmutable $source, bool $preserveDueText): ?array
+    {
+        $source = $source->setTime(0, 0);
         // These references need context beyond one date or describe a recurring schedule.
         if (preg_match('/前年|翌年|同年|前月|翌月|同月|前日|翌日|同日|毎[年月週日]/u', $evidence)) {
             return null;
         }
         // Read the longest expression first. In particular, a year is part of the date, even if invalid.
-        $pattern = '#(?<![0-9])(?:' . self::YEAR . '?' . self::MONTH . self::MONTH_PART . '?'
-            . '|' . self::YEAR . '(?:末)?|月末|一昨日|昨日|今日|本日|明後日|明日'
-            . '|' . self::WEEK . '(?:の?[月火水木金土日]曜(?:日)?)?'
-            . '|[0-9]{4}[-/][0-9]+[-/][0-9]+|[0-9]+/[0-9]+|[0-9]+日(?!間))#u';
-        $count = preg_match_all($pattern, $evidence, $matches, PREG_OFFSET_CAPTURE);
+        $count = preg_match_all('#' . self::DATE . '#u', $evidence, $matches, PREG_OFFSET_CAPTURE);
         if ($count !== 1 && $count !== 2) {
             return null;
         }
@@ -52,9 +109,13 @@ final class ProjectTrendSchedule
             || (preg_match('#^[0-9]#', $tail) && !preg_match('#^[0-9]{1,2}[:時]#u', $tail))) {
             return null;
         }
+        $rangeStartLabel = '';
         if ($count === 2) {
             $between = substr($evidence, $firstOffset + strlen($firstToken), $lastOffset - $firstOffset - strlen($firstToken));
-            if (!preg_match('#^\s*' . self::RANGE_SEPARATOR . '\s*$#uD', $between)) {
+            $timedRange = '#^(\s*(?:' . self::WEEKDAY_LABEL . '\s*)?(?:' . self::CLOCK . ')?)\s*' . self::RANGE_SEPARATOR . '\s*$#uD';
+            if ($preserveDueText && preg_match($timedRange, $between, $parts)) {
+                $rangeStartLabel = $parts[1];
+            } elseif (!preg_match('#^\s*' . self::RANGE_SEPARATOR . '\s*$#uD', $between)) {
                 return null;
             }
             $second = self::period($lastToken, $source, $start);
@@ -65,10 +126,21 @@ final class ProjectTrendSchedule
         }
         $format = $start->format('Y') === $end->format('Y') && $start->format('Y') === $source->format('Y') ? 'n/j' : 'Y/n/j';
         $timing = $start->format($format);
-        if ($start != $end) {
-            $timing .= '〜' . $end->format($format);
-        } else {
+        if ($start != $end || trim($rangeStartLabel) !== '') {
+            $timing = self::appendLabel($timing, $rangeStartLabel) . '〜' . $end->format($format);
+        } elseif (!$preserveDueText) {
             $timing .= self::clockSuffix($tail);
+        }
+        if ($preserveDueText) {
+            $times = self::dueTimes($evidence);
+            if ($times === null || ($start == $end && count($times) === 2 && $times[1] < $times[0])
+                || !self::matchesWeekday($rangeStartLabel, $start)
+                || (($start == $end || $count === 2) && !self::matchesWeekday($tail, $end))
+            ) {
+                return null;
+            }
+            // A due cell may also specify a condition or deadline, e.g. 明日まで（期限）.
+            $timing = $prefix . self::appendLabel($timing, $tail);
         }
         return ['start_date' => $start->format('Y-m-d'), 'end_date' => $end->format('Y-m-d'), 'timing' => $timing];
     }
@@ -177,11 +249,49 @@ final class ProjectTrendSchedule
         return [$date, $date];
     }
 
+    private static function matchesWeekday(string $label, DateTimeImmutable $date): bool
+    {
+        return !preg_match('#^\s*' . self::WEEKDAY_LABEL . '#u', $label, $match)
+            || self::WEEKDAYS[$match[1]] === (int) $date->format('N') - 1;
+    }
+
+    /** @return list<int>|null Minutes since midnight, or null for invalid or ambiguous times. */
+    private static function dueTimes(string $text): ?array
+    {
+        $count = preg_match_all('#' . self::CLOCK . '#u', $text, $matches, PREG_SET_ORDER | PREG_UNMATCHED_AS_NULL);
+        if ($count > 2 || ($count === 2 && !preg_match('#' . self::CLOCK . '\s*' . self::RANGE_SEPARATOR . '#u', $text))) {
+            return null;
+        }
+        $times = [];
+        foreach ($matches as $match) {
+            $minutes = self::clockMinutes($match);
+            if ($minutes === null) {
+                return null;
+            }
+            $times[] = $minutes;
+        }
+        return $times;
+    }
+
+    private static function clockMinutes(array $m): ?int
+    {
+        $hour = (int) $m[2];
+        $minute = $m[5] !== null ? 30 : (int) ($m[3] ?? $m[4] ?? 0);
+        if (strlen($m[2]) > 2 || ($m[3] !== null && !preg_match('/^[0-9]{2}$/D', $m[3]))
+            || strlen($m[4] ?? '') > 2 || $minute > 59 || $hour > 23 || ($m[1] !== null && $hour > 12)
+        ) {
+            return null;
+        }
+        if ($m[1] !== null) {
+            $hour = $hour % 12 + ($m[1] === '午後' ? 12 : 0);
+        }
+        return $hour * 60 + $minute;
+    }
+
     private static function clockSuffix(string $tail): string
     {
         // Only display a clock attached to this day; durations and clock intervals stay in the quoted text.
-        $pattern = '#^\s*(?:の|に)?\s*(午前|午後)?\s*([0-9]{1,2})(?::([0-9]{2})|時(?:([0-9]{1,2})分|(半))?)'
-            . '(?![0-9:間分半])#u';
+        $pattern = '#^\s*(?:の|に)?\s*' . self::CLOCK . '(?![0-9:間分半])#u';
         if (!preg_match($pattern, $tail, $m, PREG_UNMATCHED_AS_NULL)) {
             return '';
         }
@@ -189,14 +299,7 @@ final class ProjectTrendSchedule
         if (preg_match('#^\s*' . self::RANGE_SEPARATOR . '|[0-9](?::[0-9]{2}|時(?!間))#u', $afterTime)) {
             return '';
         }
-        $hour = (int) $m[2];
-        $minute = $m[5] !== null ? 30 : (int) ($m[3] ?? $m[4] ?? 0);
-        if ($minute > 59 || $hour > 23 || ($m[1] !== null && $hour > 12)) {
-            return '';
-        }
-        if ($m[1] !== null) {
-            $hour = $hour % 12 + ($m[1] === '午後' ? 12 : 0);
-        }
-        return sprintf(' %d:%02d', $hour, $minute);
+        $minutes = self::clockMinutes($m);
+        return $minutes === null ? '' : sprintf(' %d:%02d', intdiv($minutes, 60), $minutes % 60);
     }
 }

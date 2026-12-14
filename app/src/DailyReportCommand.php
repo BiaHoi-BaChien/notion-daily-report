@@ -122,7 +122,7 @@ final class DailyReportCommand
 
             $classified = $this->reportBuilder->classifyAndSort($items, $today);
             $contextBuilder = new BriefContextBuilder(
-                $this->notionClient, $this->propertyExtractor, $this->timezone, $this->logger, $this->pageTitleCache
+                $this->notionClient, $this->propertyExtractor, $this->timezone, $this->logger
             );
             $classified = $this->loadHealthComparisons($classified, $today, $runId);
             $brief = $this->buildReportBrief($contextBuilder, $today, $runId);

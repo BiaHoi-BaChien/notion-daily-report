@@ -194,21 +194,26 @@ final class NotionClient implements NotionClientInterface
         return $page;
     }
 
-    public function retrieveBlockChildren(string $blockId, ?MeetingRunBudget $budget = null): iterable
-    {
+    public function retrieveBlockChildren(
+        string $blockId,
+        ?MeetingRunBudget $budget = null,
+        ?callable $descendInto = null
+    ): iterable {
         $this->assertConfigured($blockId);
         $visited = [];
         $requests = 0;
-        $blocks = $this->readBlockChildren($blockId, $visited, $requests, $budget, 1);
+        $blocks = $this->readBlockChildren($blockId, $visited, $requests, $budget, 1, $descendInto);
         return $budget === null ? iterator_to_array($blocks, false) : $blocks;
     }
 
+    /** @return \Generator<int, array<string, mixed>, void, bool> Returns true to stop all enclosing traversals. */
     private function readBlockChildren(
         string $blockId,
         array &$visited,
         int &$requests,
         ?MeetingRunBudget $budget,
-        int $depth
+        int $depth,
+        ?callable $descendInto
     ): \Generator
     {
         $budget?->assertNestingDepth($depth);
@@ -250,9 +255,20 @@ final class NotionClient implements NotionClientInterface
                 if (in_array($block['type'] ?? '', ['child_page', 'child_database', 'link_to_page'], true)) {
                     continue;
                 }
+                if ($descendInto !== null && !isset($block['parent']['block_id']) && !isset($block['parent']['page_id'])) {
+                    $block['parent'] = ['type' => 'block_id', 'block_id' => $blockId];
+                }
                 yield $block;
-                if (($block['has_children'] ?? false) === true) {
-                    yield from $this->readBlockChildren($block['id'], $visited, $requests, $budget, $depth + 1);
+                if (($block['has_children'] ?? false) !== true) {
+                    continue;
+                }
+                $action = $descendInto === null ? BlockTraversal::ReadChildren : $descendInto($block);
+                if ($action === false || $action === BlockTraversal::SkipChildren) {
+                    continue;
+                }
+                $finished = yield from $this->readBlockChildren($block['id'], $visited, $requests, $budget, $depth + 1, $descendInto);
+                if ($finished || $action === BlockTraversal::FinishAfterChildren) {
+                    return true;
                 }
             }
             $cursor = ($page['has_more'] ?? false) ? ($page['next_cursor'] ?? '') : null;
@@ -263,6 +279,7 @@ final class NotionClient implements NotionClientInterface
                 $cursors[$cursor] = true;
             }
         } while ($cursor !== null);
+        return false;
     }
 
     /**

@@ -148,7 +148,7 @@ Update `app/config/app.php` if your Notion property names differ from the defaul
 
 Add more entries to the `sources` array to process multiple Notion sources in one run. Each source is fetched, extracted, and filtered independently; if one source fails, the batch logs that failure and continues with the remaining enabled sources.
 
-`OPENAI_API_KEY` is optional. With `OPENAI_ENABLED=true`, recent meeting notes are sent to the Responses API for up to five source-backed project trends. The result is reused by every delivery format; schedules and health measurements are not sent. If AI is disabled, unavailable, or returns invalid results, the local schedule and health sections remain and project trends show their unavailable status.
+`OPENAI_API_KEY` is optional. With `OPENAI_ENABLED=true`, the Responses API selects up to five project trends from rows in the `タスクの期限・予定` tables of recent meeting notes. The request includes the report date, meeting dates and IDs, and table rows with their IDs. Other meeting content, calendar data and health measurements are excluded. Every delivery format reuses the result. If AI is disabled, unavailable, or returns invalid results, the local schedule and health sections remain and project trends show their unavailable status.
 
 The OpenAI API requires a model in each request; there is no server-side `AUTO` model. This app supports an app-level `OPENAI_MODEL=auto`, which tries `OPENAI_MODEL_CANDIDATES` from left to right and falls back to the local classified report if none are available. You can also set `OPENAI_MODEL` to one exact model available in your project.
 
@@ -163,7 +163,7 @@ Notion report creation is optional. Set `REPORT_NOTION_ENABLED=true` and `REPORT
 - 「今日の予定」「案件動向」「以降の予定」「健康」「その他」の順に表示します。健康・その他は対象データがある場合に表示します。Notionはアイコンなしcallout、HTMLメールは枠付きセクション、Slack・テキストメールは見出しと箇条書きです。見出し・案件名・日付ラベルの文字サイズをそろえ、太字で区別します（テキストメールは装飾なし）。
 - 「今日の要点」「明日の時間付き予定」は表示しません。本日期限の案件タスクは「今日の予定」内、明日の予定は「以降の予定」の日付別一覧にまとめます。期限ソースの取得失敗は「本日期限：取得不可」と表示します。
 - 予定は表を使わず、太字の時刻とリンク付き予定名を同じ箇条書きに表示します。案件名は次の行にグレーで添えます。長いタイトルは省略せず折り返し、Notionの配列上限を超える場合は続きの段落・calloutに分割します。
-- 「案件動向」は直近14日間に登録された議事録を会議日でも確認し、当日以降の具体的な予定を3〜5件を目安に最大5件紹介します。当日の予定にある案件には限定しません。AIは候補となる原文を1行単位で選びます。PHPがその行を出典と照合し、議事録の案件情報と本文から案件名を特定し、日付を読み取ります。「来週」などの相対日付は会議日を基準にします。日報には原文を条件や但し書きも含めて出典リンクとともに表示します。中止済みの予定や、案件と日付の対応が曖昧な行は除外します。該当情報なしと取得・要約失敗は区別して表示します。健康データはAIへ送信しません。
+- 「案件動向」は、直近14日間の議事録にある「タスクの期限・予定」表から、当日以降の予定を3〜5件を目安に最大5件紹介します。今日の予定にない案件も対象です。案件名ごとに、期限・予定、タスク内容、出典の議事録へのリンクを表示します。日程が不明な行、完了・中止・延期された予定は除外します。該当情報なしと取得・要約失敗は区別して表示します。
 - 体重は前回測定、歩数は前日（欠測時は前回記録）と比較し、値の後ろに `↗（前日比 ＋824歩）`、`↘（前回比 −0.2kg）`、同値は `→（前回比 0kg）` の形式で表示します。比較対象がない・取得できない場合は追記しません。バイタルには増減を付けません。
 - その他の献立ラベルは「子どものお弁当」とします。RAMEN KIMURAの合計金額を隠す既存ルールは維持します。
 
@@ -176,12 +176,16 @@ Notion report creation is optional. Set `REPORT_NOTION_ENABLED=true` and `REPORT
 子供のお弁当の「お店」が `RAMEN KIMURA` の場合、備考先頭の `合計金額: ...` はSlack・メール・NotionレポートとAI要約への入力に表示しません。数量など後続の備考、他店の表示、元のNotionデータは維持します。
 
 - 議事録は全案件を対象に、当日を含む直近14日間の登録候補を新しい順に最大20件取得し、タイトル内の会議日（YYYY年M月D日、YYYY/M/D、YYYY-M-D）を優先して期間を確認します。会議日がなければ登録日を使います。
-- 「Decisions」「決定事項」「アクション項目」などの共通見出し直後の予定は、関連案件が1件で、上位の見出しや本文と矛盾しない場合にその案件の予定として扱います。関連案件が複数ある場合は、共通見出しだけでは案件を特定しません。
-- 本文は [Notion Markdown API](https://developers.notion.com/reference/retrieve-page-markdown) で1件ずつ取得します（Markdown v2、会議の文字起こしは要求しません）。チェック状態やリンクの表示文字を原文照合用に整えます。途中切れ、不明ブロック、警告、未対応の書式を検出した場合は、そのページだけブロックAPIで読み直します。読みかけの本文は使いません。リンク先や子ページ、別のDBはたどりません。
-- 関連案件名は予定の取得時に解決した名前を優先し、次にキャッシュを参照します。未取得または期限切れの案件だけNotionに問い合わせます。ログと同じディレクトリの `meeting-projects-<ハッシュ>.json` に、案件ID・名前・有効期限のみを保存します。APIキーと議事録データソースごとにファイルを分け、有効期間は7日です。改名をすぐ反映するには該当ファイルを削除してください。ファイルを保存できない場合も日報を続行します。議事録本文はキャッシュしません。
-- 案件動向用のNotion通信は、一覧取得・本文・案件名・ブロック再取得を合わせて64回、30秒までです。応答は1回512 KiB、合計4 MiBまで、ブロック再取得は合計1,200ブロック、入れ子8階層までです。データソースIDを指定し、一覧が1回で収まり、案件名がすべて取得済みで再取得がなければ、議事録15件で16回です。予定や健康データの取得、日報の書き込みはこの回数に含みません。
-- 議事録データは1件16,000バイト、合計96,000バイト・推定32,000トークンまで保持します。個別の上限を超えた議事録は除外し、全体の上限に達したら新たな取得を止めます。取得済みの完全な議事録があれば、その分で案件動向を作成し、各配信先に一部のみを対象とした旨を表示します。上限により1件も利用できない場合はその旨を表示します。AI送信前にも入力全体が100,000バイト・推定32,000トークン以内か確認します。
-- `project_trends_fetch_complete` ログの `request_count` は総通信回数です。`requests` に一覧（`list`）、本文（`markdown`）、案件名（`project`）、再取得（`blocks`）、DB IDの解決（`database`）の内訳を記録します。`project_cache_hits` には同じ実行中の再利用も含みます。再取得の理由は `project_trends_markdown_fallback`、上限到達の原因は `project_trends_budget_exhausted` で確認できます。
+- 「タスクの期限・予定」見出し（レベル1〜4）から、同じ階層の次の見出しまでにある最初のNotion表を対象とします。折りたたみ見出しではその中の表だけが対象です。表の全行を取得した時点で、その議事録の読み取りを終了します。
+- 先頭行は左から「期限・予定」「プロジェクト名・案件名」「タスク内容」「担当」の4列です。該当する表がない、列名が異なる、または表が空（「該当なし」のみを含む）の議事録はスキップします。すべて対象外ならAIを呼び出さず、「今日以降の予定は見つかりませんでした。」と表示します。
+- AIには日報対象日、議事録ID・会議日と、表の各行の番号・4列の値だけを渡します。セル内のリンクは表示文字を使い、直接記載されたHTTP・HTTPSのURLは `<URL>` に置き換えます。議事録のタイトル・URL・本文・チェックリスト・他の表・関連案件情報は送信しません。AIの回答は議事録IDと行番号の組み合わせに限り、PHPが該当行を照合します。担当は候補選定のみに使います。
+- 案件名とタスク内容は同じ行の該当列を使い、日付は「期限・予定」列から読み取ります。Notionの日付メンションは保存された日付を使います。時刻付きの場合はUTCオフセットまたは `time_zone` に従って `APP_TIMEZONE` に換算し、日付のみの場合はそのまま扱います。
+- 「来週」などの相対日付は会議日を基準にします。「明日（12/15 15:00）まで」などの併記は日付の一致を確認し、時刻や条件を残します。期間は終了日が日報対象日以降なら対象です。時刻が不正な場合や終了が開始より前の場合は除外します。
+- 「未完了」「12月15日までに完了」などは掲載候補に残し、「レビューを完了しました。問題はありません。」のように複数文の途中に完了報告がある行は除外します。表の外にしかない予定変更や中止は反映されません。
+- 見出しと表を探すためにページ内のブロック一覧を取得します。ページ分割、トグルやカラム内の見出しに対応し、他の表の行、別ページ、子ページ、DBは読みません。議事録のMarkdown全文取得と関連案件名の問い合わせ・キャッシュは行いません。「決定事項」などにだけ書かれた予定は対象外です。
+- 案件動向用のNotion通信は1実行あたり合計64リクエスト、1,200ブロック、入れ子8階層、30秒までです。応答は1回512 KiB、合計4 MiBまでです。一覧が1回で収まり、議事録15件それぞれのブロック一覧と対象表が各1回で取得できる場合、合計31回です。
+- 議事録データは1件16,000バイト、合計96,000バイト・推定32,000トークンまで保持します。個別の上限を超えた議事録は除外し、全体の上限に達したら新たな取得を止めます。読み終えた表があれば、その分で案件動向を作成し、各配信先に一部のみを対象とした旨を表示します。上限により1件も利用できない場合はその旨を表示します。AI送信前にも入力全体が100,000バイト・推定32,000トークン以内か確認します。
+- `project_trends_fetch_complete` ログの `request_count` は総通信回数です。`requests` に一覧（`list`）、ブロック（`blocks`）、DB IDの解決（`database`）などの内訳を記録します。上限到達の原因は `project_trends_budget_exhausted` で確認できます。
 
 追加設定（実値はローカル／本番の環境設定にのみ保存）：
 
@@ -190,10 +194,10 @@ Notion report creation is optional. Set `REPORT_NOTION_ENABLED=true` and `REPORT
 | `NOTION_MEETING_DATA_SOURCE_ID` | 議事録。空なら無効 |
 | `NOTION_MEETING_TITLE_PROPERTY` | `Name` |
 | `NOTION_MEETING_CREATED_PROPERTY` | `Created`（created_time型） |
-| `NOTION_MEETING_PROJECT_PROPERTY` | `関連Project`（Relation型） |
+| `NOTION_MEETING_PROJECT_PROPERTY` | `関連Project`（旧設定。案件動向の案件名には表の「プロジェクト名・案件名」を使用） |
 | `NOTION_WEIGHT_DETAIL_URL` / `NOTION_STEPS_DETAIL_URL` / `NOTION_VITAL_DETAIL_URL` | 各健康DBの一覧URL。空ならリンク省略 |
 
-既存のNotion integrationから追加DBを読み取れることを確認してください。モデル、通知先、スケジュールの設定は変更不要です。本文の意味に関するAIの判断は完全には機械検証できないため、出典のない要約は採用せず、件数・形式・相対日付・出典IDをPHPで検査します。
+既存のNotion integrationから追加DBを読み取れることを確認してください。モデル、通知先、スケジュールの設定は変更不要です。PHPが確認できるのは出典の行、日付、形式などです。複数の議事録にまたがる予定変更の判定はAIに依存します。
 
 ## Usage
 
@@ -257,7 +261,7 @@ Keep `.env` outside any public web root whenever possible.
 - Continues processing other sources when one source fails, and logs the failed source
 - Classifies items as `overdue`, `today`, `upcoming`, or `recent_past`
 - Formats the report locally in PHP by section, project, genre, and date/time
-- Sends recent meeting notes to OpenAI for optional source-backed project trends when configured
+- Sends only task table rows and their date and ID context to OpenAI for optional project trends
 - Saves the final report to Notion, Slack, and email when configured, and writes JSON-line logs
 - Logs source-level start/completion/failure, fetch/extraction/filter counts, classification counts, notification status, report size, and run duration for operation checks
 - Logs Notion, Slack, or email delivery failures without blocking the remaining delivery steps

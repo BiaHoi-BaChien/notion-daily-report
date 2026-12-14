@@ -272,7 +272,7 @@ final class BriefContextBuilder
         }
         foreach ([$due, $task] as $text) {
             if (preg_match('/^\[x\]/iu', $text)
-                || preg_match('/中止|キャンセル|取[り]?消[しす]|取り[止や]め|見送[りるっ]|白紙|延期|実施済|完了済|予定だった|予定[はが]?な[いし]|実施しない/u', $text)
+                || preg_match('/中止|キャンセル|取[り]?消[しす]|取り[止や]め|白紙|延期|実施済|完了済|予定だった|予定[はが]?な[いし]|実施しない/u', $text)
                 || self::reportsCompletion($text)
             ) {
                 return null;
@@ -283,7 +283,11 @@ final class BriefContextBuilder
             throw new OpenAIException('Invalid meeting date.');
         }
         $schedule = ProjectTrendSchedule::fromDueCell($due, $source);
-        if ($schedule === null || $schedule['end_date'] < $today->setTimezone($this->timezone)->format('Y-m-d')) {
+        $reportDate = $today->setTimezone($this->timezone)->format('Y-m-d');
+        if ($schedule === null || $schedule['end_date'] < $reportDate) {
+            return null;
+        }
+        if (!ProjectTrendSchedule::onlyPastDeferrals($task, $source, min($reportDate, $schedule['start_date']))) {
             return null;
         }
         return ['project' => $project, 'text' => $task, 'source' => $note] + $schedule;

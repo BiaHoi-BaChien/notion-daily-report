@@ -11,6 +11,109 @@ use PHPUnit\Framework\TestCase;
 
 final class ProjectTrendScheduleTest extends TestCase
 {
+    public function testSupplementaryDatesDoNotSupplyAMissingDeadline(): void
+    {
+        $source = new DateTimeImmutable('2026-12-14');
+        foreach ([
+            '記載なし（12/14の復旧関連）',
+            '記載なし（12/18期限の3件）',
+            '期限の記載なし (対象は12/18分)',
+            '日程未定（2026-12-18）',
+            '未定 ※12/18の会議で調整',
+            '不明（明日確認）',
+            '追って連絡（12/18の案件）',
+            '調整中（参考：12/18打ち合わせ）',
+            '承認後（審査は12/17）',
+            '日程未定 → 12/17に再確認',
+            '日程未定 → 12/17は未確定',
+            '日程未定 → 12/17で確定予定',
+            'リリース予定（参考：12/17の会議）',
+            'リリース予定（12/17の会議）',
+            '（12/17）25:00まで',
+            '（12/17）15:00〜11:00',
+            '年内の実施は不可。日程は未定。',
+            '年内の作業は不可。日程は未定。',
+            '年内には対応できない',
+            '12/17（来年内の最終便）',
+            '年内（12/17の復旧関連）',
+        ] as $due) {
+            self::assertNull(ProjectTrendSchedule::fromDueCell($due, $source), $due);
+        }
+        foreach (['12/18（時刻未定）', '12/18（担当者の記載なし）', '12/18 期限要確認', '（12/17）まで'] as $due) {
+            self::assertSame($due, ProjectTrendSchedule::fromDueCell($due, $source)['timing'] ?? null, $due);
+        }
+        self::assertSame('2026-12-17', ProjectTrendSchedule::fromDueCell('期限：（12/17）', $source)['end_date']);
+    }
+
+    #[DataProvider('explicitDeadlines')]
+    public function testExplicitDeadlineKeepsItsDateAndContext(string $due, string $label): void
+    {
+        self::assertSame([
+            'start_date' => '2026-12-17', 'end_date' => '2026-12-17', 'timing' => $label,
+        ], ProjectTrendSchedule::fromDueCell($due, new DateTimeImmutable('2026-12-14')));
+    }
+
+    public static function explicitDeadlines(): array
+    {
+        return [
+            ['12/17（年内最終便）', '12/17（年内最終便）'],
+            ['年内最終便（12/17）', '年内最終便（12/17）'],
+            ['12/17（年内最終便）15:00', '12/17（年内最終便）15:00'],
+            ['（12/17）15:00まで', '（12/17）15:00まで'],
+            ['期限：（2026-12-17）午後3時まで', '期限:（12/17）午後3時まで'],
+            ['リリース予定（12/17）', 'リリース予定（12/17）'],
+            ['日程未定 → 12/17で確定', '日程未定 → 12/17で確定'],
+            ['不明点の回答期限：12/17', '不明点の回答期限:12/17'],
+        ];
+    }
+
+    public function testOnlyClearlyDatedPastDeferralsWithASeparateTaskAreIgnored(): void
+    {
+        $source = new DateTimeImmutable('2026-12-14');
+        foreach ([
+            '修正を公開する。12/10便は見送り。' => true,
+            '公開（12/10の週次便は見送り）' => true,
+            '１２月１０日便を見送った。今回は公開する。' => true,
+            '2026-12-10便は見送り、今週の便でリリースする。' => true,
+            '12/10（木）便は見送り。12/17にリリース予定。' => true,
+            '12/10便は見送り。12/17はリリースなしで設定のみ変更。' => true,
+            '12/10はリリースなしでした。修正を公開する。' => true,
+            '今回は見送らない。予定どおりリリースする。' => true,
+            '12/10便は見送り。理由はテストが未実施。' => false,
+            '12/10便は見送り。12/11に公開。' => false,
+            '12/10便は見送り。今回もリリースを行わない。' => false,
+            '12/10便は見送り。今回もリリース無し。' => false,
+            '12/10はリリースなしでした。' => false,
+            '12/10便は見送り。' => false,
+            '12/10便は見送り（承認待ち）' => false,
+            '公開。12/10に見送りを決定。' => false,
+            '公開。12/10便は見送り。今回も見送り。' => false,
+            '公開。12/14便は見送り。' => false,
+            '公開。12/15便は見送り。' => false,
+            '公開。11/31便は見送り。' => false,
+        ] as $task => $expected) {
+            self::assertSame($expected, ProjectTrendSchedule::onlyPastDeferrals($task, $source, '2026-12-14'), $task);
+        }
+    }
+
+    public function testYearTargetsKeepTheYearAndQualifiersWithoutExpandingTheLabel(): void
+    {
+        $source = new DateTimeImmutable('2026-12-14');
+        foreach ([
+            ['2026年内が目標（遅れる場合は年明け）', 2026, '2026年内が目標（遅れる場合は年明け）'],
+            ['２０２６年内に実施', 2026, '2026年内に実施'],
+            ['年内に提出予定', 2026, '2026年内に提出予定'],
+            ['本年内が目標', 2026, '2026年内が目標'],
+            ['来年内が目標', 2027, '2027年内が目標'],
+            ['2025年内', 2025, '2025年内'],
+        ] as [$due, $year, $label]) {
+            self::assertSame([
+                'start_date' => "$year-01-01", 'end_date' => "$year-12-31", 'timing' => $label,
+            ], ProjectTrendSchedule::fromDueCell($due, $source), $due);
+        }
+        self::assertSame('12/31まで', ProjectTrendSchedule::fromDueCell('2026年末まで', $source)['timing']);
+    }
+
     public function testDueCellResolvesMatchingAnnotationsAndRetainsTimingConditions(): void
     {
         $source = new DateTimeImmutable('2026-12-14T16:00:00+07:00');
@@ -28,6 +131,9 @@ final class ProjectTrendScheduleTest extends TestCase
             '本日中（12月14日）' => '12/14中',
             '来週（12/21〜12/27）' => '12/21〜12/27',
             '12/16(水)〜12/18(金)' => '12/16(水)〜12/18(金)',
+            '2026-12-17 週次便の予定' => '12/17 週次便の予定',
+            '12/17 週次リリース' => '12/17 週次リリース',
+            '12/17 週' => null,
             '2026-12-16 09:00〜2026-12-16 11:00' => '12/16 09:00〜12/16 11:00',
             '2026-12-16 09:00〜2026-12-18 11:00まで' => '12/16 09:00〜12/18 11:00まで',
             '明日（12/16）' => null,

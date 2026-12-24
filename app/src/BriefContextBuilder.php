@@ -220,7 +220,9 @@ final class BriefContextBuilder
         }
         try {
             $summary = json_decode($json, false, 32, JSON_THROW_ON_ERROR);
-            if (!$summary instanceof \stdClass || !is_array($summary->project_trends ?? null) || count($summary->project_trends) > 5) {
+            if (!$summary instanceof \stdClass || !is_array($summary->project_trends ?? null)
+                || count($summary->project_trends) > OpenAIClientInterface::MAX_PROJECT_TRENDS
+            ) {
                 throw new OpenAIException('Invalid project trends structure.');
             }
             $trends = [];

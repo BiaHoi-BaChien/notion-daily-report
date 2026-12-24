@@ -338,9 +338,36 @@ final class BriefContextBuilderTest extends TestCase
             self::assertSame([], $result['project_trends']);
             self::assertArrayHasKey('project_trends_error', $result);
         }
-        self::assertArrayHasKey('project_trends_error', $this->applyTrendSelections($brief, array_fill(0, 6, $selection)));
         $builder = $this->builder($this->createMock(NotionClientInterface::class));
         self::assertArrayHasKey('project_trends_error', $builder->applyProjectTrends(null, $brief, $this->today(), 'test'));
+    }
+
+    public function testProjectTrendsAllowTenTasksWithoutAFetchWarningAndRejectEleven(): void
+    {
+        $rows = $selections = [];
+        foreach (range(1, 11) as $id) {
+            $rows[] = ['9/12', '案件A', "資料{$id}をレビューする", '田中'];
+            $selections[] = ['source_id' => 'note', 'row_id' => $id];
+        }
+        $brief = $this->trendBrief($rows);
+        $result = $this->applyTrendSelections($brief, array_slice($selections, 0, 10));
+        self::assertArrayNotHasKey('project_trends_error', $result);
+        self::assertCount(10, $result['project_trends']);
+
+        $renderer = new ReportBuilder($this->today()->getTimezone());
+        $reports = [$renderer->renderNotionMarkdown($renderer->renderNotionBlocks(null, [], $this->today(), $result))];
+        foreach ([ReportBuilder::FORMAT_TEXT, ReportBuilder::FORMAT_HTML, ReportBuilder::FORMAT_SLACK] as $format) {
+            $reports[] = $renderer->renderSchedule([], $this->today(), $format, $result);
+        }
+        foreach ($reports as $report) {
+            self::assertSame(10, substr_count($report, '出典：'));
+            self::assertStringContainsString('資料10をレビューする', $report);
+            self::assertStringNotContainsString('処理上限', $report);
+        }
+
+        $overLimit = $this->applyTrendSelections($brief, $selections);
+        self::assertSame([], $overLimit['project_trends']);
+        self::assertArrayHasKey('project_trends_error', $overLimit);
     }
 
     public function testProjectTrendsExcludeCanceledCompletedAndUndatedRowsEvenWhenSelected(): void

@@ -48,7 +48,7 @@ final class NotionReportTest extends TestCase
                 ['project' => $project, 'timing' => '11/2', 'text' => 'レビュー予定。', 'source' => $source],
             ]];
             $blocks = $builder->renderNotionBlocks(null, [], $today, $brief);
-            $labels = array_values(array_filter($blocks[1]['callout']['children'], static fn (array $block): bool =>
+            $labels = array_values(array_filter($blocks[array_key_last($blocks)]['callout']['children'], static fn (array $block): bool =>
                 ($block['paragraph']['rich_text'][0]['annotations']['bold'] ?? false) === true
             ));
             self::assertCount(1, $labels);
@@ -107,7 +107,7 @@ final class NotionReportTest extends TestCase
                 $item['previous_measurement'] = ['date' => $previousDate, 'numbers' => [$metric => $previousValue]];
             }
             $blocks = $builder->renderNotionBlocks(null, [$item], $today);
-            $health = $blocks[3]['callout']['children'][0]['bulleted_list_item']['rich_text'][0]['text']['content'];
+            $health = $blocks[2]['callout']['children'][0]['bulleted_list_item']['rich_text'][0]['text']['content'];
             if ($expected === '') {
                 self::assertStringNotContainsString('比', $health);
                 self::assertStringNotContainsString('比較なし', $health);
@@ -163,7 +163,7 @@ final class NotionReportTest extends TestCase
             $notion->expects(self::once())->method('createPage')->willReturnCallback(function (string $id, array $properties, array $blocks, ?string $markdown) use ($failCreate): array {
                 self::assertSame('report-destination', $id);
                 self::assertSame('Notion Daily Report 2026-10-29（確認用）', $properties['Name']['title'][0]['text']['content']);
-                self::assertSame(['今日の予定', '案件動向', '以降の予定', '健康'], array_map(static fn ($b) => $b['callout']['rich_text'][0]['text']['content'], $blocks));
+                self::assertSame(['今日の予定', '以降の予定', '健康', '案件動向'], array_map(static fn ($b) => $b['callout']['rich_text'][0]['text']['content'], $blocks));
                 $json = json_encode($blocks, JSON_UNESCAPED_UNICODE);
                 self::assertStringContainsString('↘（前回比 −1.2kg）', $json);
                 self::assertStringContainsString('↗（前日比 ＋4,029歩）', $json);

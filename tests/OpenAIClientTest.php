@@ -115,7 +115,9 @@ final class OpenAIClientTest extends TestCase
         self::assertSame('{"project_trends":[]}', $client->summarizeProjectTrends('meeting input'));
         $body = json_decode((string) $history[0]['request']->getBody(), true);
         self::assertSame('project_trends', $body['text']['format']['name']);
-        self::assertSame(5, $body['text']['format']['schema']['properties']['project_trends']['maxItems']);
+        self::assertSame(10, $body['text']['format']['schema']['properties']['project_trends']['maxItems']);
+        self::assertStringContainsString('最大10件', $body['instructions']);
+        self::assertStringNotContainsString('3〜5件', $body['instructions']);
         $schema = $body['text']['format']['schema']['properties']['project_trends']['items'];
         self::assertEqualsCanonicalizing(['source_id', 'row_id'], array_keys($schema['properties']));
         self::assertEqualsCanonicalizing(['source_id', 'row_id'], $schema['required']);

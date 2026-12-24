@@ -6,6 +6,8 @@ namespace App;
 
 interface OpenAIClientInterface
 {
+    public const MAX_PROJECT_TRENDS = 10;
+
     public function isConfigured(): bool;
 
     public function summarize(string $schedule): string;

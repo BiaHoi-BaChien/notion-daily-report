@@ -148,7 +148,7 @@ Update `app/config/app.php` if your Notion property names differ from the defaul
 
 Add more entries to the `sources` array to process multiple Notion sources in one run. Each source is fetched, extracted, and filtered independently; if one source fails, the batch logs that failure and continues with the remaining enabled sources.
 
-`OPENAI_API_KEY` is optional. With `OPENAI_ENABLED=true`, the Responses API selects up to five project trends from rows in the `タスクの期限・予定` tables of recent meeting notes. The request includes the report date, meeting dates and IDs, and table rows with their IDs. Other meeting content, calendar data and health measurements are excluded. Every delivery format reuses the result. If AI is disabled, unavailable, or returns invalid results, the local schedule and health sections remain and project trends show their unavailable status.
+`OPENAI_API_KEY` is optional. With `OPENAI_ENABLED=true`, the Responses API selects up to ten project trends from rows in the `タスクの期限・予定` tables of recent meeting notes. The request includes the report date, meeting dates and IDs, and table rows with their IDs. Other meeting content, calendar data and health measurements are excluded. Every delivery format reuses the result. If AI is disabled, unavailable, or returns invalid results, the local schedule and health sections remain and project trends show their unavailable status.
 
 The OpenAI API requires a model in each request; there is no server-side `AUTO` model. This app supports an app-level `OPENAI_MODEL=auto`, which tries `OPENAI_MODEL_CANDIDATES` from left to right and falls back to the local classified report if none are available. You can also set `OPENAI_MODEL` to one exact model available in your project.
 
@@ -160,10 +160,10 @@ Notion report creation is optional. Set `REPORT_NOTION_ENABLED=true` and `REPORT
 
 ### レポートの共通構成
 
-- 「今日の予定」「案件動向」「以降の予定」「健康」「その他」の順に表示します。健康・その他は対象データがある場合に表示します。Notionはアイコンなしcallout、HTMLメールは枠付きセクション、Slack・テキストメールは見出しと箇条書きです。見出し・案件名・日付ラベルの文字サイズをそろえ、太字で区別します（テキストメールは装飾なし）。
+- 「今日の予定」「以降の予定」「健康」「その他」「案件動向」の順に表示します。健康・その他は対象データがある場合に表示します。Notionはアイコンなしcallout、HTMLメールは枠付きセクション、Slack・テキストメールは見出しと箇条書きです。見出し・案件名・日付ラベルの文字サイズをそろえ、太字で区別します（テキストメールは装飾なし）。
 - 「今日の要点」「明日の時間付き予定」は表示しません。本日期限の案件タスクは「今日の予定」内、明日の予定は「以降の予定」の日付別一覧にまとめます。期限ソースの取得失敗は「本日期限：取得不可」と表示します。
 - 予定は表を使わず、太字の時刻とリンク付き予定名を同じ箇条書きに表示します。案件名は次の行にグレーで添えます。長いタイトルは省略せず折り返し、Notionの配列上限を超える場合は続きの段落・calloutに分割します。
-- 「案件動向」は、直近14日間の議事録にある「タスクの期限・予定」表から、当日以降の予定を3〜5件を目安に最大5件紹介します。今日の予定にない案件も対象です。案件名ごとに、期限・予定、タスク内容、出典の議事録へのリンクを表示します。日程が不明な行、完了・中止・延期された予定は除外します。該当情報なしと取得・要約失敗は区別して表示します。
+- 「案件動向」は、直近14日間の議事録にある「タスクの期限・予定」表から、当日以降の予定を全案件合わせて最大10件掲載します。同じ案件の予定も1件ずつ数えます。今日の予定にない案件も対象です。案件名ごとに、期限・予定、タスク内容、出典の議事録へのリンクを表示します。日程が不明な行、完了・中止・延期された予定は除外します。該当情報なしと取得・要約失敗は区別して表示します。
 - 体重は前回測定、歩数は前日（欠測時は前回記録）と比較し、値の後ろに `↗（前日比 ＋824歩）`、`↘（前回比 −0.2kg）`、同値は `→（前回比 0kg）` の形式で表示します。比較対象がない・取得できない場合は追記しません。バイタルには増減を付けません。
 - その他の献立ラベルは「子どものお弁当」とします。RAMEN KIMURAの合計金額を隠す既存ルールは維持します。
 
@@ -188,7 +188,8 @@ Notion report creation is optional. Set `REPORT_NOTION_ENABLED=true` and `REPORT
 - 見出しと表を探すためにページ内のブロック一覧を取得します。ページ分割、トグルやカラム内の見出しに対応し、他の表の行、別ページ、子ページ、DBは読みません。議事録のMarkdown全文取得と関連案件名の問い合わせ・キャッシュは行いません。「決定事項」などにだけ書かれた予定は対象外です。
 - 案件動向用のNotion通信は1実行あたり合計64リクエスト、1,200ブロック、入れ子8階層、30秒までです。応答は1回512 KiB、合計4 MiBまでです。一覧が1回で収まり、議事録15件それぞれのブロック一覧と対象表が各1回で取得できる場合、合計31回です。
 - 議事録データは1件16,000バイト、合計96,000バイト・推定32,000トークンまで保持します。個別の上限を超えた議事録は除外し、全体の上限に達したら新たな取得を止めます。読み終えた表があれば、その分で案件動向を作成し、各配信先に一部のみを対象とした旨を表示します。上限により1件も利用できない場合はその旨を表示します。AI送信前にも入力全体が100,000バイト・推定32,000トークン以内か確認します。
-- `project_trends_fetch_complete` ログの `request_count` は総通信回数です。`requests` に一覧（`list`）、ブロック（`blocks`）、DB IDの解決（`database`）などの内訳を記録します。上限到達の原因は `project_trends_budget_exhausted` で確認できます。
+- 「処理上限のため、取得できた議事録のみを対象にしました。」は、議事録の取得・読み取り時に上限を超え、一部の議事録だけを利用できた場合に表示します。予定の掲載数が10件に達しただけでは表示しません。
+- `project_trends_fetch_complete` ログの `request_count` は総通信回数です。`requests` に一覧（`list`）、ブロック（`blocks`）、DB IDの解決（`database`）などの内訳を記録します。上限の種類は、同じ `run_id` の `project_trends_budget_exhausted`（全体の処理を停止）または `project_trends_meeting_skipped`（個別の議事録を除外）の `resource` で確認できます。
 
 追加設定（実値はローカル／本番の環境設定にのみ保存）：
 

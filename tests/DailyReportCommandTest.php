@@ -820,7 +820,7 @@ final class DailyReportCommandTest extends TestCase
             self::assertStringContainsString('8月11日｜4,275歩', $report);
             self::assertStringContainsString('8月11日 21:11｜120/80mmHg｜脈拍70回/分', $report);
             self::assertStringNotContainsString('8月11日 07:13｜118/78mmHg｜脈拍0回/分', $report);
-            self::assertLessThan(strpos($report, 'その他'), strpos($report, '健康'));
+            self::assertMatchesRegularExpression('/今日の予定.*以降の予定.*健康.*その他.*案件動向/us', $report);
         }
     }
 
@@ -894,7 +894,7 @@ final class DailyReportCommandTest extends TestCase
         $deadline['title'] = '期限タスク';
         $deadline['source_name'] = '各案件のタスク';
         $blocks = $builder->renderNotionBlocks(null, $builder->classifyAndSort([$task, $tomorrow, $deadline], $today), $today);
-        self::assertSame(['今日の予定', '案件動向', '以降の予定'], array_map(static fn (array $block): string => $block['callout']['rich_text'][0]['text']['content'], $blocks));
+        self::assertSame(['今日の予定', '以降の予定', '案件動向'], array_map(static fn (array $block): string => $block['callout']['rich_text'][0]['text']['content'], $blocks));
         foreach ($blocks as $block) {
             self::assertSame('callout', $block['type']);
             self::assertArrayNotHasKey('icon', $block['callout']);
@@ -1057,8 +1057,9 @@ final class DailyReportCommandTest extends TestCase
         $blocks = $builder->renderNotionBlocks(null, [], $today);
         self::assertCount(3, $blocks);
         self::assertSame('該当なし', $blocks[0]['callout']['children'][0]['bulleted_list_item']['rich_text'][0]['text']['content']);
-        self::assertSame('以降の予定', $blocks[2]['callout']['rich_text'][0]['text']['content']);
-        self::assertSame('該当なし', $blocks[2]['callout']['children'][0]['bulleted_list_item']['rich_text'][0]['text']['content']);
+        self::assertSame('以降の予定', $blocks[1]['callout']['rich_text'][0]['text']['content']);
+        self::assertSame('該当なし', $blocks[1]['callout']['children'][0]['bulleted_list_item']['rich_text'][0]['text']['content']);
+        self::assertSame('案件動向', $blocks[2]['callout']['rich_text'][0]['text']['content']);
     }
 
     public function testSharesProjectTrendsAcrossDeliveryChannelsRegardlessOfNotionSwitch(): void

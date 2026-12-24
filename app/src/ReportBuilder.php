@@ -177,32 +177,6 @@ final class ReportBuilder
         }
         $this->appendNotionSection($blocks, '今日の予定', $todayRows);
 
-        $trendRows = [];
-        $groups = [];
-        foreach ($brief['project_trends'] ?? [] as $trend) {
-            $groups[$trend['project']][] = $trend;
-        }
-        foreach ($groups as $project => $trends) {
-            $trendRows[] = $this->notionLabel((string) $project);
-            foreach ($trends as $trend) {
-                $this->appendNotionRichBullet($trendRows, $this->notionText($trend['timing'] . '｜' . $trend['text']));
-                $source = $trend['source'];
-                $sourceTitle = preg_replace('/^\d{4}(?:年|[-\/])\d{1,2}(?:月|[-\/])\d{1,2}(?:日)?\s*(?:\d{1,2}:\d{2})?\s*/u', '', $source['title']) ?? $source['title'];
-                $trendRows[] = $this->notionParagraph($this->notionText('出典：' . $source['date_label'] . ' ' . $sourceTitle, $this->notionUrl($source)), 'gray');
-            }
-        }
-        if ($trendRows === []) {
-            $trendRows[] = $this->notionBullet($this->notionText(isset($brief['project_trends_error'])
-                ? '案件動向：' . $brief['project_trends_error'] : '今日以降の予定は見つかりませんでした。'));
-        }
-        if (!empty($brief['project_trends_partial'])) {
-            $notice = $brief['project_trends_partial'] === 'budget'
-                ? '処理上限のため、取得できた議事録のみを対象にしました。'
-                : '一部の議事録を取得できなかったため、取得できた分のみを対象にしました。';
-            $trendRows[] = $this->notionParagraph($this->notionText($notice), 'gray');
-        }
-        $this->appendNotionSection($blocks, '案件動向', $trendRows);
-
         $upcomingRows = [];
         $currentDate = null;
         $upcoming = array_merge($this->upcomingItems($items, $today), $this->tomorrowTimedTodoAndCalendarItems($items, $today));
@@ -266,6 +240,32 @@ final class ReportBuilder
             }
             $this->appendNotionSection($blocks, 'その他', $otherRows);
         }
+
+        $trendRows = [];
+        $groups = [];
+        foreach ($brief['project_trends'] ?? [] as $trend) {
+            $groups[$trend['project']][] = $trend;
+        }
+        foreach ($groups as $project => $trends) {
+            $trendRows[] = $this->notionLabel((string) $project);
+            foreach ($trends as $trend) {
+                $this->appendNotionRichBullet($trendRows, $this->notionText($trend['timing'] . '｜' . $trend['text']));
+                $source = $trend['source'];
+                $sourceTitle = preg_replace('/^\d{4}(?:年|[-\/])\d{1,2}(?:月|[-\/])\d{1,2}(?:日)?\s*(?:\d{1,2}:\d{2})?\s*/u', '', $source['title']) ?? $source['title'];
+                $trendRows[] = $this->notionParagraph($this->notionText('出典：' . $source['date_label'] . ' ' . $sourceTitle, $this->notionUrl($source)), 'gray');
+            }
+        }
+        if ($trendRows === []) {
+            $trendRows[] = $this->notionBullet($this->notionText(isset($brief['project_trends_error'])
+                ? '案件動向：' . $brief['project_trends_error'] : '今日以降の予定は見つかりませんでした。'));
+        }
+        if (!empty($brief['project_trends_partial'])) {
+            $notice = $brief['project_trends_partial'] === 'budget'
+                ? '処理上限のため、取得できた議事録のみを対象にしました。'
+                : '一部の議事録を取得できなかったため、取得できた分のみを対象にしました。';
+            $trendRows[] = $this->notionParagraph($this->notionText($notice), 'gray');
+        }
+        $this->appendNotionSection($blocks, '案件動向', $trendRows);
 
         return $blocks;
     }

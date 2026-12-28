@@ -39,8 +39,8 @@ final class PropertyExtractor
             'date_has_time' => $dateInfo['date_has_time'],
             'date_end_has_time' => $dateInfo['date_end_has_time'],
             'status' => $this->extractStatus($properties, $source['status_property'] ?? null),
-            'genre' => $this->extractGenre($properties, $source['genre_property'] ?? null),
-            'project' => $this->extractProject($properties, $source['project_property'] ?? null),
+            'genre' => $this->extractOptionalTextProperty($properties, $source['genre_property'] ?? null),
+            'project' => $this->extractOptionalTextProperty($properties, $source['project_property'] ?? null),
             'project_relation_ids' => $this->extractRelationIds($properties, $source['project_property'] ?? null),
             'extra' => $this->extractExtraProperties($properties, $source['extra_properties'] ?? []),
             'numbers' => $this->extractNumberProperties($properties, $source['number_properties'] ?? []),
@@ -157,16 +157,6 @@ final class PropertyExtractor
         }
 
         $date = $property['date'] ?? null;
-        if ($date === null) {
-            return [
-                'date' => null,
-                'date_start' => null,
-                'date_end' => null,
-                'date_has_time' => false,
-                'date_end_has_time' => false,
-            ];
-        }
-
         if (!is_array($date) || empty($date['start'])) {
             return [
                 'date' => null,
@@ -203,34 +193,14 @@ final class PropertyExtractor
         $property = $this->requiredProperty($properties, (string) $propertyName);
         $type = $property['type'] ?? null;
 
-        if ($type === 'status') {
-            return $property['status']['name'] ?? null;
-        }
-
-        if ($type === 'select') {
-            return $property['select']['name'] ?? null;
+        if ($type === 'status' || $type === 'select') {
+            return $property[$type]['name'] ?? null;
         }
 
         throw new PropertyExtractionException(sprintf(
             'Property "%s" must be a Notion status or select property.',
             (string) $propertyName
         ));
-    }
-
-    /**
-     * @param array<string, mixed> $properties
-     */
-    private function extractGenre(array $properties, mixed $propertyName): ?string
-    {
-        return $this->extractOptionalTextProperty($properties, $propertyName);
-    }
-
-    /**
-     * @param array<string, mixed> $properties
-     */
-    private function extractProject(array $properties, mixed $propertyName): ?string
-    {
-        return $this->extractOptionalTextProperty($properties, $propertyName);
     }
 
     /**
@@ -292,16 +262,12 @@ final class PropertyExtractor
     {
         $type = $property['type'] ?? null;
 
-        if ($type === 'status') {
-            return $this->nonEmptyString($property['status']['name'] ?? null);
+        if ($type === 'status' || $type === 'select') {
+            return $this->nonEmptyString($property[$type]['name'] ?? null);
         }
 
-        if ($type === 'select') {
-            return $this->nonEmptyString($property['select']['name'] ?? null);
-        }
-
-        if ($type === 'multi_select') {
-            return $this->joinNames($property['multi_select'] ?? null);
+        if ($type === 'multi_select' || $type === 'relation') {
+            return $this->joinNames($property[$type] ?? null);
         }
 
         if ($type === 'rich_text' || $type === 'title') {
@@ -314,10 +280,6 @@ final class PropertyExtractor
 
         if ($type === 'rollup') {
             return $this->extractRollupText($property['rollup'] ?? null);
-        }
-
-        if ($type === 'relation') {
-            return $this->joinNames($property['relation'] ?? null);
         }
 
         return null;

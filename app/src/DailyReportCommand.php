@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace App;
 
 use App\Exception\ConfigException;
-use App\Exception\OpenAIException;
 use App\Exception\PropertyExtractionException;
 use App\Exception\ResourceBudgetExceededException;
 use DateTimeImmutable;
@@ -142,10 +141,11 @@ final class DailyReportCommand
                 'api_send_count' => $brief['api_send_count'],
             ]);
 
-            $report = $this->reportBuilder->renderSchedule($classified, $today, ReportBuilder::FORMAT_TEXT, $brief);
-            $slackReport = $this->reportBuilder->renderSchedule($classified, $today, ReportBuilder::FORMAT_SLACK, $brief);
-            $mailHtmlReport = $this->reportBuilder->renderSchedule($classified, $today, ReportBuilder::FORMAT_HTML, $brief);
-            $notionReportResult = $this->saveNotionReport(null, $classified, $today, $runId, $brief);
+            $blocks = $this->reportBuilder->renderNotionBlocks(null, $classified, $today, $brief);
+            $report = $this->reportBuilder->renderScheduleFromBlocks($blocks, $today);
+            $slackReport = $this->reportBuilder->renderScheduleFromBlocks($blocks, $today, ReportBuilder::FORMAT_SLACK);
+            $mailHtmlReport = $this->reportBuilder->renderScheduleFromBlocks($blocks, $today, ReportBuilder::FORMAT_HTML);
+            $notionReportResult = $this->saveNotionReport($blocks, $today, $runId);
             $slackStatus = $this->previewNotion ? 'disabled' : $this->sendSlackReport($slackReport, $runId);
             $mailStatus = $this->previewNotion ? 'disabled' : $this->sendMailReport($mailHtmlReport, $report, $today, $runId);
             if ($this->previewNotion) {
@@ -661,10 +661,10 @@ final class DailyReportCommand
     }
 
     /**
-     * @param array<int, array<string, mixed>> $items
+     * @param array<int, array<string, mixed>> $blocks
      * @return array{status: string, page_id: ?string, page_url: ?string}
      */
-    private function saveNotionReport(?string $comment, array $items, DateTimeImmutable $today, string $runId, array $brief = []): array
+    private function saveNotionReport(array $blocks, DateTimeImmutable $today, string $runId): array
     {
         $reportConfig = $this->config['notion_report'] ?? [];
         if (!is_array($reportConfig) || (($reportConfig['enabled'] ?? false) !== true && !$this->previewNotion)) {
@@ -686,19 +686,18 @@ final class DailyReportCommand
 
         $title = sprintf('Notion Daily Report %s', $today->setTimezone($this->timezone)->format('Y-m-d')) . ($this->previewNotion ? '（確認用）' : '');
         $properties = $this->notionReportProperties($reportConfig, $title, $today, $runId);
-        $children = $this->reportBuilder->renderNotionBlocks($comment, $items, $today, $brief);
 
         try {
-            $page = $this->notionClient->createPage($dataSourceId, $properties, $children, $this->reportBuilder->renderNotionMarkdown($children));
+            $page = $this->notionClient->createPage($dataSourceId, $properties, $blocks, $this->reportBuilder->renderNotionMarkdown($blocks));
         } catch (Throwable $exception) {
             $this->logger->error('notion_report_failed', [
                 'run_id' => $runId,
                 'data_source_id' => $dataSourceId,
-                'block_count' => count($children),
+                'block_count' => count($blocks),
                 'exception_class' => $exception::class,
                 'error' => $exception->getMessage(),
             ]);
-            $this->sendNotionReportFailureMail($exception, $dataSourceId, count($children), $today, $runId);
+            $this->sendNotionReportFailureMail($exception, $dataSourceId, count($blocks), $today, $runId);
             return ['status' => 'failed', 'page_id' => null, 'page_url' => null];
         }
 
@@ -709,7 +708,7 @@ final class DailyReportCommand
             'data_source_id' => $dataSourceId,
             'page_id' => $pageId,
             'page_url' => $pageUrl,
-            'block_count' => count($children),
+            'block_count' => count($blocks),
         ]);
 
         return ['status' => 'sent', 'page_id' => $pageId, 'page_url' => $pageUrl];

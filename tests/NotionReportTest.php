@@ -59,6 +59,7 @@ final class NotionReportTest extends TestCase
             self::assertStringContainsString('11/2｜レビュー予定。', $markdown);
             foreach ([ReportBuilder::FORMAT_TEXT, ReportBuilder::FORMAT_SLACK, ReportBuilder::FORMAT_HTML] as $format) {
                 $report = $builder->renderSchedule([], $today, $format, $brief);
+                self::assertSame($report, $builder->renderScheduleFromBlocks($blocks, $today, $format));
                 self::assertStringContainsString($project, $report);
                 self::assertStringContainsString('10/30｜リリース予定。', $report);
                 self::assertStringContainsString('11/2｜レビュー予定。', $report);

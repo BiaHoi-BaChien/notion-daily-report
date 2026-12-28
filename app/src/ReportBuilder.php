@@ -68,12 +68,21 @@ final class ReportBuilder
      */
     public function renderSchedule(array $items, DateTimeImmutable $today, string $format = self::FORMAT_TEXT, array $brief = []): string
     {
+        $blocks = $this->renderNotionBlocks(null, $items, $today, $brief);
+        return $this->renderScheduleFromBlocks($blocks, $today, $format);
+    }
+
+    /**
+     * @param array<int, array<string, mixed>> $blocks
+     */
+    public function renderScheduleFromBlocks(array $blocks, DateTimeImmutable $today, string $format = self::FORMAT_TEXT): string
+    {
         $header = $this->formatText($this->todayHeader($today), $format);
         if ($format === self::FORMAT_HTML) {
             $header = '<p style="margin:0 0 16px;">' . $header . '</p>';
         }
         return $header . PHP_EOL . PHP_EOL
-            . $this->renderDeliveryBlocks($this->renderNotionBlocks(null, $items, $today, $brief), $format) . PHP_EOL;
+            . $this->renderDeliveryBlocks($blocks, $format) . PHP_EOL;
     }
 
     private function renderDeliveryBlocks(array $blocks, string $format): string
@@ -124,8 +133,8 @@ final class ReportBuilder
         $text = '';
         foreach ($fragments as $fragment) {
             $value = $fragment['text']['content'];
-            $url = $fragment['text']['link']['url'] ?? null;
-            $formatted = $this->formatTitle(['title' => $value, 'url' => $url], $format);
+            $url = $this->notionUrl($fragment['text']['link']['url'] ?? null);
+            $formatted = $this->formatTitle($value, $url, $format);
             if ($format === self::FORMAT_TEXT && $url !== null && ($includePlainUrls || $value === '詳細')) {
                 $formatted .= '：' . $url;
             }
@@ -168,9 +177,10 @@ final class ReportBuilder
 
         $todayRows = [];
         $this->appendNotionScheduleRows($todayRows, $this->todayTodoItems($items));
-        if ($this->todayProjectTaskItems($items) !== []) {
+        $projectTasks = $this->todayProjectTaskItems($items);
+        if ($projectTasks !== []) {
             $todayRows[] = $this->notionLabel('本日期限');
-            $this->appendNotionScheduleRows($todayRows, $this->todayProjectTaskItems($items));
+            $this->appendNotionScheduleRows($todayRows, $projectTasks);
         }
         if (($brief['source_status']['各案件のタスク'] ?? true) !== true) {
             $todayRows[] = $this->notionBullet($this->notionText('本日期限：取得不可'));
@@ -191,16 +201,16 @@ final class ReportBuilder
         }
         $this->appendNotionSection($blocks, '以降の予定', $upcomingRows);
 
-        $healthGroups = $this->healthGroups($items);
-        if ($healthGroups !== []) {
-            $healthRows = [];
-            foreach ($healthGroups as $label => $healthItems) {
-                foreach ($healthItems as $healthItem) {
-                    $row = $this->healthRow($label, $healthItem);
-                    $row['text'] .= $this->healthComparisonText($healthItem);
-                    $healthRows[] = $this->notionBullet($this->notionLinkedRow($row));
-                }
+        $healthRows = [];
+        foreach ($this->latestHealthMeasurements($items) as $label => $item) {
+            $text = $this->notionText($label . '：' . $this->healthText($item) . $this->healthComparisonText($item));
+            $url = $this->notionUrl($item['detail_url'] ?? null);
+            if ($url !== null) {
+                array_push($text, ...$this->notionText('｜'), ...$this->notionText('詳細', $url));
             }
+            $healthRows[] = $this->notionBullet($text);
+        }
+        if ($healthRows !== []) {
             $this->appendNotionSection($blocks, '健康', $healthRows);
         }
 
@@ -210,7 +220,7 @@ final class ReportBuilder
         if ($childLunches !== [] || $identityDocuments !== [] || $birthdays !== []) {
             $otherRows = [];
 
-            foreach ($this->sortRows($childLunches, true) as $childLunch) {
+            foreach ($this->sortRows($childLunches) as $childLunch) {
                 $text = ($childLunch['status'] ?? '') === '利用しない'
                     ? 'お弁当は利用しません。' : $this->childLunchText($childLunch);
                 if ($text !== null) {
@@ -221,7 +231,7 @@ final class ReportBuilder
             if ($identityDocuments !== []) {
                 $otherRows[] = $this->notionLabel('身分証明書の有効期限');
                 $currentDate = null;
-                foreach ($this->sortRows($identityDocuments, true) as $item) {
+                foreach ($this->sortRows($identityDocuments) as $item) {
                     $start = $this->dateTimeFromItem($item, 'date_start');
                     $dateKey = $this->dateGroupKey($start);
                     if ($dateKey !== $currentDate) {
@@ -233,10 +243,8 @@ final class ReportBuilder
                 }
             }
 
-            if ($birthdays !== []) {
-                foreach ($this->sortRows($birthdays, true) as $birthday) {
-                    $this->appendNotionRichBullet($otherRows, $this->notionText('誕生日：' . substr($this->birthdayText($birthday), strlen('・'))));
-                }
+            foreach ($this->sortRows($birthdays) as $birthday) {
+                $this->appendNotionRichBullet($otherRows, $this->notionText('誕生日：' . $this->birthdayText($birthday)));
             }
             $this->appendNotionSection($blocks, 'その他', $otherRows);
         }
@@ -252,7 +260,8 @@ final class ReportBuilder
                 $this->appendNotionRichBullet($trendRows, $this->notionText($trend['timing'] . '｜' . $trend['text']));
                 $source = $trend['source'];
                 $sourceTitle = preg_replace('/^\d{4}(?:年|[-\/])\d{1,2}(?:月|[-\/])\d{1,2}(?:日)?\s*(?:\d{1,2}:\d{2})?\s*/u', '', $source['title']) ?? $source['title'];
-                $trendRows[] = $this->notionParagraph($this->notionText('出典：' . $source['date_label'] . ' ' . $sourceTitle, $this->notionUrl($source)), 'gray');
+                $citation = '出典：' . $source['date_label'] . ' ' . $sourceTitle;
+                $trendRows[] = $this->notionParagraph($this->notionText($citation, $this->notionUrl($source['url'] ?? null)), 'gray');
             }
         }
         if ($trendRows === []) {
@@ -308,12 +317,16 @@ final class ReportBuilder
     {
         $children = $children === [] ? [$this->notionBullet($this->notionText('該当なし'))] : $children;
         foreach (array_chunk($children, self::NOTION_MAX_ARRAY_ELEMENTS) as $index => $chunk) {
-            $heading = $this->notionText($title . ($index === 0 ? '' : '（続き）'));
-            foreach ($heading as &$text) {
-                $text['annotations'] = ['bold' => true];
-            }
-            unset($text);
-            $blocks[] = $this->notionCallout(null, $heading, $chunk);
+            $heading = $title . ($index === 0 ? '' : '（続き）');
+            $blocks[] = [
+                'object' => 'block',
+                'type' => 'callout',
+                'callout' => [
+                    'rich_text' => $this->notionText($heading, annotations: ['bold' => true]),
+                    'color' => 'default',
+                    'children' => $chunk,
+                ],
+            ];
         }
     }
 
@@ -333,21 +346,14 @@ final class ReportBuilder
     {
         foreach ($this->sortNotionTableRows($items) as $item) {
             $text = [];
-            $time = $this->dateText($item, false);
-            if ($time !== '' && $time !== '終日') {
-                $text = $this->notionText($time . '  ');
-                foreach ($text as &$fragment) {
-                    $fragment['annotations'] = ['bold' => true];
-                }
-                unset($fragment);
+            $time = $this->scheduleTime($item);
+            if ($time !== '') {
+                $text = $this->notionText($time . '  ', annotations: ['bold' => true]);
             }
             array_push($text, ...$this->notionTitleText($item));
             $group = $this->displayGroupName($item);
             if ($group !== null) {
-                foreach ($this->notionText("\n" . $group) as $fragment) {
-                    $fragment['annotations'] = ['color' => 'gray'];
-                    $text[] = $fragment;
-                }
+                array_push($text, ...$this->notionText("\n" . $group, annotations: ['color' => 'gray']));
             }
             $this->appendNotionRichBullet($blocks, $text);
         }
@@ -372,18 +378,6 @@ final class ReportBuilder
             && $previous['date'] === (new DateTimeImmutable($item['date'], $this->timezone))->modify('-1 day')->format('Y-m-d')
             ? '前日比' : '前回比';
         return sprintf(' %s（%s %s%s%s）', $arrow, $comparison, $sign, $this->healthNumber(abs($difference)), $metric === 'weight' ? 'kg' : '歩');
-    }
-
-    private function healthRow(string $label, array $item): array
-    {
-        return ['text' => $label . '：' . substr($this->healthText($item), strlen('・')), 'label' => '詳細', 'url' => $item['detail_url'] ?? null];
-    }
-
-    private function notionLinkedRow(array $row): array
-    {
-        $text = $this->notionText($row['text']);
-        $url = $this->notionUrl($row);
-        return $url === null ? $text : array_merge($text, $this->notionText('｜'), $this->notionText($row['label'], $url));
     }
 
     private function todayHeader(DateTimeImmutable $today): string
@@ -424,8 +418,6 @@ final class ReportBuilder
             $items,
             fn (array $item): bool => ($item['classification'] ?? null) === 'today'
                 && !$this->isHoliday($item)
-                && !$this->isIdentityDocument($item)
-                && !$this->isChildLunch($item)
                 && ($this->isTodo($item) || $this->isCalendar($item))
         ));
     }
@@ -519,9 +511,9 @@ final class ReportBuilder
 
     /**
      * @param array<int, array<string, mixed>> $items
-     * @return array<string, array<int, array<string, mixed>>>
+     * @return array<string, array<string, mixed>>
      */
-    private function healthGroups(array $items): array
+    private function latestHealthMeasurements(array $items): array
     {
         $definitions = [
             'weight' => '体重',
@@ -547,7 +539,7 @@ final class ReportBuilder
                     (string) ($left['created_time'] ?? ''),
                 ];
             });
-            $groups[$label] = array_slice($matches, 0, 1);
+            $groups[$label] = $matches[0];
         }
 
         return $groups;
@@ -560,16 +552,16 @@ final class ReportBuilder
         $numbers = is_array($item['numbers'] ?? null) ? $item['numbers'] : [];
 
         return match ($item['health_metric'] ?? null) {
-            'weight' => sprintf('・%s｜%skg', $date, $this->healthNumber($numbers['weight'] ?? null)),
-            'steps' => sprintf('・%s｜%s歩', $date, $this->healthNumber($numbers['steps'] ?? null)),
+            'weight' => sprintf('%s｜%skg', $date, $this->healthNumber($numbers['weight'] ?? null)),
+            'steps' => sprintf('%s｜%s歩', $date, $this->healthNumber($numbers['steps'] ?? null)),
             'vital' => sprintf(
-                '・%s｜%s/%smmHg｜脈拍%s回/分',
+                '%s｜%s/%smmHg｜脈拍%s回/分',
                 $date,
                 $this->healthNumber($numbers['systolic'] ?? null),
                 $this->healthNumber($numbers['diastolic'] ?? null),
                 $this->healthNumber($numbers['pulse'] ?? null)
             ),
-            default => sprintf('・%s', $date),
+            default => $date,
         };
     }
 
@@ -598,22 +590,17 @@ final class ReportBuilder
     }
 
     /** @param array<string, mixed> $item */
-    private function birthdayText(array $item, string $format = self::FORMAT_TEXT): string
+    private function birthdayText(array $item): string
     {
         $birthdate = DateTimeImmutable::createFromFormat('!Y-m-d', (string) ($item['extra']['birthdate'] ?? ''), $this->timezone);
         $date = $birthdate ? $birthdate->format('Y年m月d日') : '生年月日不明';
         $age = trim((string) ($item['extra']['age'] ?? ''));
 
-        return sprintf('・%s｜%s｜%s', $this->formatText((string) ($item['title'] ?? '無題'), $format), $date, $age === '' ? '年齢不明' : $age . '歳');
+        return sprintf('%s｜%s｜%s', (string) ($item['title'] ?? '無題'), $date, $age === '' ? '年齢不明' : $age . '歳');
     }
 
-    /**
-     * @param array<string, mixed> $item
-     */
-    private function formatTitle(array $item, string $format): string
+    private function formatTitle(string $title, ?string $url, string $format): string
     {
-        $title = $this->displayTitle($item);
-        $url = $this->notionUrl($item);
         if ($url === null) {
             return $this->formatText($title, $format);
         }
@@ -638,12 +625,8 @@ final class ReportBuilder
         };
     }
 
-    /**
-     * @param array<string, mixed> $item
-     */
-    private function notionUrl(array $item): ?string
+    private function notionUrl(mixed $url): ?string
     {
-        $url = $item['url'] ?? null;
         if (!is_string($url) || trim($url) === '') {
             return null;
         }
@@ -658,17 +641,11 @@ final class ReportBuilder
      */
     private function notionLabel(string $text): array
     {
-        $richText = $this->notionText($text);
-        foreach ($richText as &$fragment) {
-            $fragment['annotations'] = ['bold' => true];
-        }
-        unset($fragment);
-        return $this->notionParagraph($richText);
+        return $this->notionParagraph($this->notionText($text, annotations: ['bold' => true]));
     }
 
     /**
      * @param array<int, array<string, mixed>> $richText
-     * @param array<int, array<string, mixed>> $children
      * @return array<string, mixed>
      */
     private function notionBullet(array $richText): array
@@ -683,42 +660,13 @@ final class ReportBuilder
     }
 
     /**
-     * @param array<int, array<string, mixed>> $richText
-     * @return array<string, mixed>
-     */
-    private function notionCallout(?string $emoji, array $richText, array $children = []): array
-    {
-        $callout = [
-            'object' => 'block',
-            'type' => 'callout',
-            'callout' => [
-                'rich_text' => $richText,
-                'color' => 'default',
-            ],
-        ];
-
-        if ($children !== []) {
-            $callout['callout']['children'] = $children;
-        }
-
-        if ($emoji !== null) {
-            $callout['callout']['icon'] = [
-                'type' => 'emoji',
-                'emoji' => $emoji,
-            ];
-        }
-
-        return $callout;
-    }
-
-    /**
      * @param array<string, mixed> $item
      * @return array<int, array<string, mixed>>
      */
     private function notionTitleText(array $item): array
     {
         $title = $this->displayTitle($item);
-        return $this->notionText($title, $this->notionUrl($item));
+        return $this->notionText($title, $this->notionUrl($item['url'] ?? null));
     }
 
     /**
@@ -801,19 +749,22 @@ final class ReportBuilder
     /**
      * @return array<int, array<string, mixed>>
      */
-    private function notionText(string $text, ?string $href = null): array
+    private function notionText(string $text, ?string $href = null, array $annotations = []): array
     {
-        $text = $text === '' ? ' ' : $text;
         $chunks = $this->utf8ByteChunks($text, 1800);
 
-        return array_map(static function (string $chunk) use ($href): array {
-            return [
+        return array_map(static function (string $chunk) use ($href, $annotations): array {
+            $fragment = [
                 'type' => 'text',
                 'text' => [
                     'content' => $chunk,
                     'link' => $href === null ? null : ['url' => $href],
                 ],
             ];
+            if ($annotations !== []) {
+                $fragment['annotations'] = $annotations;
+            }
+            return $fragment;
         }, $chunks);
     }
 
@@ -924,23 +875,26 @@ final class ReportBuilder
         return $project === '' ? self::GROUP_OTHER : $project;
     }
 
-    private function groupPriority(string $group): int
+    /** @return array{int, string, string} */
+    private function groupSortKey(array $item): array
     {
-        return match ($group) {
+        $group = $this->groupName($item);
+        $priority = match ($group) {
             self::GROUP_OTHER => 90,
             self::GROUP_SCHOOL => 91,
             self::GROUP_LIFE => 92,
             default => 10,
         };
+        return [$priority, $group, $item['title'] ?? ''];
     }
 
     /**
      * @param array<int, array<string, mixed>> $items
      * @return array<int, array<string, mixed>>
      */
-    private function sortRows(array $items, bool $includeDate): array
+    private function sortRows(array $items): array
     {
-        usort($items, function (array $left, array $right) use ($includeDate): int {
+        usort($items, function (array $left, array $right): int {
             $leftDate = $this->sortDateValue($left);
             $rightDate = $this->sortDateValue($right);
 
@@ -948,15 +902,7 @@ final class ReportBuilder
                 return $leftDate <=> $rightDate;
             }
 
-            return [
-                $this->groupPriority($this->groupName($left)),
-                $this->groupName($left),
-                $left['title'] ?? '',
-            ] <=> [
-                $this->groupPriority($this->groupName($right)),
-                $this->groupName($right),
-                $right['title'] ?? '',
-            ];
+            return $this->groupSortKey($left) <=> $this->groupSortKey($right);
         });
 
         return $items;
@@ -989,15 +935,7 @@ final class ReportBuilder
                 return $leftSortDate <=> $rightSortDate;
             }
 
-            return [
-                $this->groupPriority($this->groupName($left)),
-                $this->groupName($left),
-                $left['title'] ?? '',
-            ] <=> [
-                $this->groupPriority($this->groupName($right)),
-                $this->groupName($right),
-                $right['title'] ?? '',
-            ];
+            return $this->groupSortKey($left) <=> $this->groupSortKey($right);
         });
 
         return $items;
@@ -1006,41 +944,18 @@ final class ReportBuilder
     /**
      * @param array<string, mixed> $item
      */
-    private function dateText(array $item, bool $includeDate): string
+    private function scheduleTime(array $item): string
     {
+        if (($item['date_has_time'] ?? false) !== true) {
+            return '';
+        }
         $start = $this->dateTimeFromItem($item, 'date_start');
         if ($start === null) {
             return '';
         }
 
-        $end = $this->dateTimeFromItem($item, 'date_end');
-        $hasStartTime = ($item['date_has_time'] ?? false) === true;
-        $hasEndTime = ($item['date_end_has_time'] ?? false) === true;
-
-        if (!$includeDate && !$hasStartTime) {
-            return '終日';
-        }
-
-        $startFormat = $includeDate ? ($hasStartTime ? 'm/d H:i' : 'm/d') : 'H:i';
-        $startText = $start->format($startFormat);
-
-        if ($end !== null) {
-            if ($includeDate) {
-                if ($end->format('Y-m-d') === $start->format('Y-m-d') && $hasEndTime) {
-                    $endFormat = 'H:i';
-                } else {
-                    $endFormat = $hasEndTime ? 'm/d H:i' : 'm/d';
-                }
-            } else {
-                $endFormat = $hasEndTime ? 'H:i' : '';
-            }
-
-            if ($endFormat !== '') {
-                return sprintf('%s - %s', $startText, $end->format($endFormat));
-            }
-        }
-
-        return $startText;
+        $end = ($item['date_end_has_time'] ?? false) === true ? $this->dateTimeFromItem($item, 'date_end') : null;
+        return $start->format('H:i') . ($end === null ? '' : ' - ' . $end->format('H:i'));
     }
 
     /**
@@ -1137,14 +1052,11 @@ final class ReportBuilder
         if (($extra['shop'] ?? '') === 'RAMEN KIMURA') {
             $note = preg_replace('/\A合計金額: [^、]*(?:、|$)/u', '', $note) ?? $note;
         }
-        if ($note !== '') {
+        if (trim($note) !== '') {
             $parts[] = $note;
         }
 
-        return implode(' ', array_values(array_filter(
-            $parts,
-            static fn (string $part): bool => trim($part) !== ''
-        )));
+        return implode(' ', $parts);
     }
 
     /**
